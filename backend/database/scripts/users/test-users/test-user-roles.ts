@@ -68,7 +68,8 @@ export async function testRolesAndOwnershipTransfer(
     targetRole: "admin",
   });
   assert(
-    unchangedAdmin.updated_at === promotedUser.updated_at,
+    unchangedAdmin.updated_at === promotedUser.updated_at &&
+      unchangedAdmin.revision === promotedUser.revision,
     "assigning an existing role should not rewrite the user",
   );
   await assertRejectsWithMessage(

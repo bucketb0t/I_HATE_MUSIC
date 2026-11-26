@@ -1,3 +1,4 @@
+import { rejects } from "node:assert/strict";
 import type { StoredUser } from "../../../users/read/read-users";
 import type {
   NormalUserTestResult,
@@ -89,7 +90,7 @@ export async function testDisableAndReactivate(
   owner: StoredUser,
   normalUser: NormalUserTestResult,
 ): Promise<void> {
-  const { auth, authContext, userWrites, testRunId } = context;
+  const { auth, authContext, turso, userWrites, testRunId } = context;
 
   await userWrites.disableUser({
     currentUserId: owner.id,
@@ -100,6 +101,28 @@ export async function testDisableAndReactivate(
       .length === 0,
     "disabling should revoke all Better Auth sessions",
   );
+
+  const sessionTime = new Date().toISOString();
+  await rejects(
+    () =>
+      turso.execute({
+        sql: `
+        INSERT INTO session (id, token, "userId", "createdAt", "updatedAt", "expiresAt")
+        VALUES (?, ?, ?, ?, ?, ?)
+      `,
+        args: [
+          `${testRunId}-late-session`,
+          `${testRunId}-late-token`,
+          normalUser.authUserId,
+          sessionTime,
+          sessionTime,
+          new Date(Date.now() + 60_000).toISOString(),
+        ],
+      }),
+    /User account is not active\./,
+    "the database should reject a session that reaches it after the disable commits",
+  );
+
   await assertRejectsWithMessage(
     () =>
       userWrites.disableUser({
@@ -156,8 +179,8 @@ export async function testDisableAndReactivate(
   );
 }
 
-/** Test deletion rollback: failed profile updates preserve auth records. */
-export async function testProjectDeletionFailureSafety(
+/** A failed auth deletion rolls back the profile change and session cleanup. */
+export async function testLinkedDeletionRollback(
   context: UserDatabaseTestContext,
   currentOwner: StoredUser,
 ): Promise<void> {
@@ -191,14 +214,12 @@ export async function testProjectDeletionFailureSafety(
     "failed-deletion test signup should begin with login credentials",
   );
 
-  /* Force the profile deletion update to fail. */
   await turso.execute({
     sql: `
-      CREATE TRIGGER reject_project_profile_delete_for_test
-      BEFORE UPDATE OF status ON users
-      WHEN NEW.status = 'deleted'
+      CREATE TRIGGER reject_auth_user_delete_for_test
+      BEFORE DELETE ON "user"
       BEGIN
-        SELECT RAISE(ABORT, 'forced project deletion failure');
+        SELECT RAISE(ABORT, 'forced authentication deletion failure');
       END
     `,
     args: [],
@@ -211,11 +232,11 @@ export async function testProjectDeletionFailureSafety(
           currentUserId: currentOwner.id,
           targetUserId: deleteTarget.id,
         }),
-      "account deletion should fail when the project profile cannot be updated",
+      "account deletion should fail when the authentication account cannot be removed",
     );
   } finally {
     await turso.execute({
-      sql: "DROP TRIGGER reject_project_profile_delete_for_test",
+      sql: "DROP TRIGGER reject_auth_user_delete_for_test",
       args: [],
     });
   }
@@ -356,6 +377,15 @@ export async function testAccountDeletion(
   assert(
     reusedEmailSignup.user.id !== signup.user.id,
     "deleted email should be reusable with a different username",
+  );
+  const retiredUsernameLogin = await auth.api.signInWithIdentifier({
+    body: { identifier: username, password },
+    asResponse: true,
+  });
+  assert(
+    retiredUsernameLogin.status === 401 &&
+      !retiredUsernameLogin.headers.has("set-cookie"),
+    "a retired username should not sign in to the account using its former email",
   );
 }
 

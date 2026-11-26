@@ -1,11 +1,9 @@
-import { createAuthUserLifecycle } from "@/backend/authentication/auth-user-lifecycle";
+import { authUserLifecycle } from "@/backend/authentication/auth-user-lifecycle";
 import { turso } from "../database-module";
 import { createUserReader } from "./read/read-users";
 import { createUserWriter } from "./write/write-users";
 
 export const userReader = createUserReader(turso);
-
-const authUserLifecycle = createAuthUserLifecycle(turso);
 
 export const userWriter = createUserWriter({
   database: turso,

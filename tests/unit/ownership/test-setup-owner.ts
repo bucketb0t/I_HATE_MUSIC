@@ -21,6 +21,7 @@ function createOwner(authProviderUserId: string | null): StoredUser {
     status: "active",
     created_at: 1,
     updated_at: 1,
+    revision: 0,
   };
 }
 

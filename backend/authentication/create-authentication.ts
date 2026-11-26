@@ -1,8 +1,14 @@
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { nextCookies } from "better-auth/next-js";
-import type { UserReader } from "@/backend/database/users/read/read-users";
-import type { UserWriter } from "@/backend/database/users/write/write-users";
+import type {
+  StoredUser,
+  UserReader,
+} from "@/backend/database/users/read/read-users";
+import {
+  USERNAME_TAKEN_MESSAGE,
+  type UserWriter,
+} from "@/backend/database/users/write/write-users";
 import {
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
@@ -11,6 +17,7 @@ import {
 import {
   requireValidEmail,
   requireValidUsername,
+  toLookupValue,
 } from "@/backend/database/users/validation/validate-user-input";
 import { createAccountManagement } from "./account-management";
 import type { OwnerSetupContext } from "@/backend/ownership/owner-setup-context";
@@ -38,6 +45,7 @@ export interface AuthenticationDependencies {
     UserWriter,
     | "createNormalUserAfterSignup"
     | "createOrLinkOwnerAfterSignup"
+    | "recoverFailedSignup"
     | "deleteUser"
     | "updateUsername"
   >;
@@ -47,8 +55,6 @@ export interface AuthenticationDependencies {
 export function createAuthentication(dependencies: AuthenticationDependencies) {
   const { configuration, database, ownerSetupContext, userReader, userWriter } =
     dependencies;
-  let deleteCreatedAuthUser: ((authUserId: string) => Promise<void>) | null =
-    null;
 
   function isOwnerSetupIdentity(email: string, username: string): boolean {
     const ownerSetupIdentity = ownerSetupContext.getIdentity();
@@ -107,8 +113,19 @@ export function createAuthentication(dependencies: AuthenticationDependencies) {
       user: {
         create: {
           before: async (user) => {
-            const email = requireValidEmail(user.email);
-            const username = requireValidUsername(String(user.name ?? ""));
+            let email: string;
+            let username: string;
+            try {
+              email = requireValidEmail(user.email);
+              username = requireValidUsername(String(user.name ?? ""));
+            } catch (error) {
+              throw new APIError("BAD_REQUEST", {
+                message:
+                  error instanceof Error
+                    ? error.message
+                    : "Enter a valid email and username.",
+              });
+            }
             const isOwnerSetup = isOwnerSetupIdentity(email, username);
             const existingEmailUser = await userReader.getUserByEmail(email);
 
@@ -130,7 +147,9 @@ export function createAuthentication(dependencies: AuthenticationDependencies) {
               existingUsernameUser &&
               existingUsernameUser.id !== existingEmailUser?.id
             ) {
-              throw new Error("Username is already registered.");
+              throw new APIError("CONFLICT", {
+                message: USERNAME_TAKEN_MESSAGE,
+              });
             }
 
             return {
@@ -143,7 +162,8 @@ export function createAuthentication(dependencies: AuthenticationDependencies) {
           },
           after: async (user) => {
             const username = String(user.name ?? "");
-            const createProjectUser = isOwnerSetupIdentity(user.email, username)
+            const isOwnerSetup = isOwnerSetupIdentity(user.email, username);
+            const createProjectUser = isOwnerSetup
               ? userWriter.createOrLinkOwnerAfterSignup
               : userWriter.createNormalUserAfterSignup;
 
@@ -154,22 +174,34 @@ export function createAuthentication(dependencies: AuthenticationDependencies) {
                 username,
               });
             } catch (profileError) {
-              if (!deleteCreatedAuthUser) {
-                throw new AggregateError(
-                  [profileError],
-                  "Signup failed before authentication cleanup was available.",
-                );
-              }
-
+              let savedProfile: StoredUser | null;
               try {
-                await deleteCreatedAuthUser(user.id);
-              } catch (cleanupError) {
+                savedProfile = await userWriter.recoverFailedSignup(user.id);
+              } catch (recoveryError) {
                 throw new AggregateError(
-                  [profileError, cleanupError],
-                  "Signup failed and the incomplete authentication account could not be removed.",
+                  [profileError, recoveryError],
+                  "Signup failed and the saved account state could not be resolved.",
                 );
               }
 
+              if (
+                savedProfile?.status === "active" &&
+                savedProfile.role === (isOwnerSetup ? "owner" : "user") &&
+                savedProfile.email_lookup === toLookupValue(user.email) &&
+                savedProfile.username_lookup === toLookupValue(username)
+              ) {
+                return;
+              }
+
+              if (
+                !savedProfile &&
+                profileError instanceof Error &&
+                profileError.message === USERNAME_TAKEN_MESSAGE
+              ) {
+                throw new APIError("CONFLICT", {
+                  message: USERNAME_TAKEN_MESSAGE,
+                });
+              }
               throw profileError;
             }
           },
@@ -204,11 +236,6 @@ export function createAuthentication(dependencies: AuthenticationDependencies) {
       nextCookies(),
     ],
   });
-
-  deleteCreatedAuthUser = async (authUserId) => {
-    const context = await authentication.$context;
-    await context.internalAdapter.deleteUser(authUserId);
-  };
 
   return authentication;
 }

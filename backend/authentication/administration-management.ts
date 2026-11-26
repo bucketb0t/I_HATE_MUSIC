@@ -134,7 +134,7 @@ export function createAdministrationManagement(
           method: "POST",
           body: z
             .object({
-              targetUserId: z.string().min(1).max(128),
+              targetUserId: z.string().trim().min(1).max(128),
               status: z.enum(["active", "disabled"]),
             })
             .strict(),

@@ -17,6 +17,7 @@ const validUserRow: StoredUser = {
   status: "active",
   created_at: 1_700_000_000_000,
   updated_at: 1_700_000_000_100,
+  revision: 0,
 };
 
 /** Test row validation, schema strictness, and complete-list validation. */

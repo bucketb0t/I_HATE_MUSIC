@@ -4,7 +4,7 @@ import { z } from "zod";
 const userRoleSchema = z.enum(["owner", "admin", "user"]);
 const userStatusSchema = z.enum(["active", "disabled", "deleted"]);
 
-/* Strict row schema for SELECT * queries. */
+/* Strict row schema for the versioned user view. */
 
 export const storedUserSchema = z
   .strictObject({
@@ -18,6 +18,7 @@ export const storedUserSchema = z
     status: userStatusSchema,
     created_at: z.number().int().nonnegative(),
     updated_at: z.number().int().nonnegative(),
+    revision: z.number().int().nonnegative(),
   })
   .refine((user) => user.updated_at >= user.created_at, {
     message: "updated_at cannot be earlier than created_at.",

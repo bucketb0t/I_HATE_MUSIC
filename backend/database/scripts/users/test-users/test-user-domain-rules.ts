@@ -30,6 +30,7 @@ const baseUser: StoredUser = {
   status: "active",
   created_at: 1_700_000_000_000,
   updated_at: 1_700_000_000_000,
+  revision: 0,
 };
 
 function createUser(

@@ -56,31 +56,38 @@ export async function runProjectMigrationsScript(): Promise<void> {
     .sort();
 
   for (const migrationFile of migrationFiles) {
-    const appliedMigration = await turso.execute({
-      sql: "SELECT id FROM project_migrations WHERE id = ? LIMIT 1",
-      args: [migrationFile],
-    });
-
-    if (appliedMigration.rows.length > 0) {
-      console.log(`Project migration already applied: ${migrationFile}`);
-      continue;
-    }
-
     const migrationSql = await readFile(
       new URL(`../../migrations/${migrationFile}`, import.meta.url),
       "utf8",
     );
+    const transaction = await turso.transaction("write");
 
-    /*
-     * SQL runs before history is recorded; migrations must be idempotent or transactional
-     * so interrupted runs can safely retry.
-     */
-    await turso.executeMultiple(migrationSql);
-    await turso.execute({
-      sql: "INSERT INTO project_migrations (id, applied_at) VALUES (?, ?)",
-      args: [migrationFile, Date.now()],
-    });
-    console.log(`Project migration applied: ${migrationFile}`);
+    try {
+      const appliedMigration = await transaction.execute({
+        sql: "SELECT id FROM project_migrations WHERE id = ? LIMIT 1",
+        args: [migrationFile],
+      });
+
+      if (appliedMigration.rows.length > 0) {
+        console.log(`Project migration already applied: ${migrationFile}`);
+        continue;
+      }
+
+      await transaction.executeMultiple(migrationSql);
+      await transaction.execute({
+        sql: "INSERT INTO project_migrations (id, applied_at) VALUES (?, ?)",
+        args: [migrationFile, Date.now()],
+      });
+      await transaction.commit();
+      console.log(`Project migration applied: ${migrationFile}`);
+    } catch (error) {
+      if (!transaction.closed) {
+        await transaction.rollback();
+      }
+      throw error;
+    } finally {
+      transaction.close();
+    }
   }
 }
 

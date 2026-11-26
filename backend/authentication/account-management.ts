@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { BetterAuthPlugin } from "better-auth";
 import {
   APIError,
@@ -13,7 +14,12 @@ import type {
   UserReader,
   UserRole,
 } from "@/backend/database/users/read/read-users";
-import type { UserWriter } from "@/backend/database/users/write/write-users";
+import {
+  OWNER_DELETION_MESSAGE,
+  USER_ACCOUNT_CHANGED_MESSAGE,
+  USERNAME_TAKEN_MESSAGE,
+  type UserWriter,
+} from "@/backend/database/users/write/write-users";
 import {
   requireValidEmail,
   requireValidUsername,
@@ -52,6 +58,7 @@ export function createAccountManagement(
   const { getUserByAuthProviderId, getUserByUsername } =
     dependencies.userReader;
   const { deleteUser, updateUsername } = dependencies.userWriter;
+  const usernameSignInIdentity = new AsyncLocalStorage<string>();
 
   async function requireAccountProfile(authUserId: string) {
     const profile = await getUserByAuthProviderId(authUserId);
@@ -65,6 +72,29 @@ export function createAccountManagement(
 
   return {
     id: "project-account" as const,
+    init() {
+      return {
+        options: {
+          databaseHooks: {
+            session: {
+              create: {
+                before: async (session) => {
+                  const expectedAuthUserId = usernameSignInIdentity.getStore();
+                  if (
+                    expectedAuthUserId &&
+                    session.userId !== expectedAuthUserId
+                  ) {
+                    throw new APIError("UNAUTHORIZED", {
+                      message: invalidCredentialsMessage,
+                    });
+                  }
+                },
+              },
+            },
+          },
+        },
+      };
+    },
     rateLimit: [
       { pathMatcher: (path) => path === "/account/close", window: 300, max: 5 },
     ],
@@ -85,6 +115,7 @@ export function createAccountManagement(
         async (ctx) => {
           const identifier = ctx.body.identifier.trim();
           let email: string;
+          let expectedAuthUserId: string | undefined;
 
           if (identifier.includes("@")) {
             try {
@@ -107,27 +138,36 @@ export function createAccountManagement(
             }
 
             const profile = await getUserByUsername(username);
-            if (!profile) {
+            if (
+              !profile ||
+              profile.status !== "active" ||
+              !profile.auth_provider_user_id
+            ) {
               return rejectInvalidCredentials(
                 ctx.body.password,
                 ctx.context.password.hash,
               );
             }
             email = profile.email;
+            expectedAuthUserId = profile.auth_provider_user_id;
           }
 
-          const response = await dispatchAuthEndpoint(emailSignInEndpoint, {
-            context: ctx.context,
-            body: {
-              email,
-              password: ctx.body.password,
-              rememberMe: ctx.body.rememberMe,
-            },
-            headers: ctx.headers,
-            request: ctx.request,
-            method: "POST",
-            asResponse: true,
-          });
+          const signIn = () =>
+            dispatchAuthEndpoint(emailSignInEndpoint, {
+              context: ctx.context,
+              body: {
+                email,
+                password: ctx.body.password,
+                rememberMe: ctx.body.rememberMe,
+              },
+              headers: ctx.headers,
+              request: ctx.request,
+              method: "POST",
+              asResponse: true,
+            });
+          const response = await (expectedAuthUserId
+            ? usernameSignInIdentity.run(expectedAuthUserId, signIn)
+            : signIn());
 
           if (!(response instanceof Response)) {
             throw new APIError("INTERNAL_SERVER_ERROR", {
@@ -193,7 +233,7 @@ export function createAccountManagement(
           } catch (error) {
             if (
               error instanceof Error &&
-              error.message === "Username is already registered."
+              error.message === USERNAME_TAKEN_MESSAGE
             ) {
               throw new APIError("BAD_REQUEST", { message: error.message });
             }
@@ -228,7 +268,7 @@ export function createAccountManagement(
           );
           if (profile.role === "owner") {
             throw new APIError("FORBIDDEN", {
-              message: "Transfer ownership before deleting the owner account.",
+              message: OWNER_DELETION_MESSAGE,
             });
           }
 
@@ -252,6 +292,14 @@ export function createAccountManagement(
               targetUserId: profile.id,
             });
           } catch (error) {
+            if (error instanceof Error) {
+              if (error.message === USER_ACCOUNT_CHANGED_MESSAGE) {
+                throw new APIError("CONFLICT", { message: error.message });
+              }
+              if (error.message === OWNER_DELETION_MESSAGE) {
+                throw new APIError("FORBIDDEN", { message: error.message });
+              }
+            }
             ctx.context.logger.error("Account closure failed.", error);
             throw new APIError("INTERNAL_SERVER_ERROR", {
               message: "Could not close account. Please try again.",

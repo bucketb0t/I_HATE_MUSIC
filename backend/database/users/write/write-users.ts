@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Client } from "@libsql/client";
+import type { Client, Transaction } from "@libsql/client";
 import type { AuthUserLifecycle } from "@/backend/authentication/auth-user-lifecycle";
 import {
   requireActiveUser,
@@ -7,6 +7,7 @@ import {
   requireStoredUser,
 } from "../permissions/user-permissions";
 import {
+  createUserReader,
   type StoredUser,
   type UserReader,
   type UserRole,
@@ -22,6 +23,15 @@ import {
 
 export const USER_ACCOUNT_CHANGED_MESSAGE =
   "User account changed. Refresh and try again.";
+export const OWNER_DELETION_MESSAGE =
+  "Transfer ownership before deleting the owner account.";
+export const OWNER_LOGIN_REQUIRED_MESSAGE =
+  "The new owner must have a linked password login.";
+export const USERNAME_TAKEN_MESSAGE = "Username is already registered.";
+
+const matchingRevision = `EXISTS (
+  SELECT 1 FROM user_revisions WHERE user_id = users.id AND revision = ?
+)`;
 
 export interface UpdateUsernameInput {
   currentUserId: string;
@@ -75,6 +85,7 @@ export interface UserWriter {
   createNormalUserAfterSignup(
     input: CreateNormalUserAfterSignupInput,
   ): Promise<StoredUser>;
+  recoverFailedSignup(authProviderUserId: string): Promise<StoredUser | null>;
   updateUsername(input: UpdateUsernameInput): Promise<StoredUser>;
   disableUser(input: DisableUserInput): Promise<StoredUser>;
   deleteUser(input: DeleteUserInput): Promise<StoredUser>;
@@ -84,11 +95,48 @@ export interface UserWriter {
 }
 
 export interface CreateUserWriterDependencies {
-  database: Pick<Client, "execute" | "batch" | "transaction">;
+  database: Pick<Client, "execute" | "transaction">;
   userReader: UserReader;
   authUserLifecycle: AuthUserLifecycle;
   generateId?: () => string;
   getCurrentTime?: () => number;
+}
+
+async function readChangedUser(
+  transaction: Transaction,
+  userId: string,
+  rowsAffected: number,
+  errorMessage = USER_ACCOUNT_CHANGED_MESSAGE,
+): Promise<StoredUser> {
+  if (rowsAffected !== 1) {
+    throw new Error(errorMessage);
+  }
+  const user = await createUserReader(transaction).getUserById(userId);
+  return requireStoredUser(user, "Written user was not found.");
+}
+
+async function requireUnchangedUser(
+  transaction: Transaction,
+  user: StoredUser,
+): Promise<void> {
+  const result = await transaction.execute({
+    sql: `
+      SELECT 1 FROM users_with_revision
+      WHERE id = ? AND revision = ? AND status = ? AND role = ?
+        AND auth_provider_user_id IS ?
+    `,
+    args: [
+      user.id,
+      user.revision,
+      user.status,
+      user.role,
+      user.auth_provider_user_id,
+    ],
+  });
+
+  if (result.rows.length !== 1) {
+    throw new Error(USER_ACCOUNT_CHANGED_MESSAGE);
+  }
 }
 
 /** Create user commands from explicit storage, lifecycle, ID, and clock dependencies. */
@@ -102,15 +150,78 @@ export function createUserWriter(
     generateId = randomUUID,
     getCurrentTime = Date.now,
   } = dependencies;
-  const {
-    getUserByAuthProviderId,
-    getUserByEmail,
-    getUserById,
-    getUserByUsername,
-    getOwner,
-  } = userReader;
-  const { deleteLinkedUserRecords, disableLinkedUserRecords } =
+  const { getUserByAuthProviderId, getUserById, getOwner } = userReader;
+  const { deleteAuthUser, hasPasswordLogin, revokeSessions } =
     authUserLifecycle;
+
+  async function withWriteTransaction<Result>(
+    action: (transaction: Transaction) => Promise<Result>,
+  ): Promise<Result> {
+    const transaction = await turso.transaction("write");
+    try {
+      const result = await action(transaction);
+      await transaction.commit();
+      return result;
+    } catch (error) {
+      if (!transaction.closed) {
+        await transaction.rollback();
+      }
+      throw error;
+    } finally {
+      transaction.close();
+    }
+  }
+
+  async function insertSignupProfile(
+    { authProviderUserId, email, username }: CreateNormalUserAfterSignupInput,
+    role: "user" | "owner",
+  ): Promise<StoredUser> {
+    const userId = generateId();
+    const now = getCurrentTime();
+
+    return withWriteTransaction(async (transaction) => {
+      const reader = createUserReader(transaction);
+      const existingUser =
+        await reader.getUserByAuthProviderId(authProviderUserId);
+      if (existingUser) {
+        if (existingUser.role !== role) {
+          throw new Error(
+            "Auth account is already linked to a user with a different role.",
+          );
+        }
+        return existingUser;
+      }
+      if (await reader.getUserByEmail(email)) {
+        throw new Error("Email is already registered.");
+      }
+      if (await reader.getUserByUsername(username)) {
+        throw new Error(USERNAME_TAKEN_MESSAGE);
+      }
+
+      const result = await transaction.execute({
+        sql: `
+          INSERT INTO users (
+            id, auth_provider_user_id, email, email_lookup, username,
+            username_lookup, role, status, created_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+        `,
+        args: [
+          userId,
+          authProviderUserId,
+          email,
+          toLookupValue(email),
+          username,
+          toLookupValue(username),
+          role,
+          now,
+          now,
+        ],
+      });
+
+      return readChangedUser(transaction, userId, result.rowsAffected);
+    });
+  }
 
   /** Create or link the first owner profile within the trusted owner setup context. */
   async function createOrLinkOwnerAfterSignup(
@@ -156,71 +267,34 @@ export function createUserWriter(
       }
 
       const now = getCurrentTime();
-      await turso.execute({
-        sql: `
-        UPDATE users
-        SET auth_provider_user_id = ?, updated_at = ?
-        WHERE id = ? AND auth_provider_user_id IS NULL
-      `,
-        args: [authProviderUserId, now, existingOwner.id],
+      return withWriteTransaction(async (transaction) => {
+        const result = await transaction.execute({
+          sql: `
+            UPDATE users
+            SET auth_provider_user_id = ?, updated_at = MAX(?, updated_at)
+            WHERE id = ? AND auth_provider_user_id IS NULL
+              AND role = 'owner' AND status = 'active' AND ${matchingRevision}
+          `,
+          args: [
+            authProviderUserId,
+            now,
+            existingOwner.id,
+            existingOwner.revision,
+          ],
+        });
+
+        return readChangedUser(
+          transaction,
+          existingOwner.id,
+          result.rowsAffected,
+        );
       });
-
-      const linkedOwner = await getUserById(existingOwner.id);
-      const storedLinkedOwner = requireStoredUser(
-        linkedOwner,
-        "Linked owner was not found.",
-      );
-
-      if (storedLinkedOwner.auth_provider_user_id !== authProviderUserId) {
-        throw new Error("Owner is already linked to another auth account.");
-      }
-
-      return storedLinkedOwner;
     }
 
-    const existingEmail = await getUserByEmail(email);
-    if (existingEmail) {
-      throw new Error("Email is already registered.");
-    }
-
-    const existingUsername = await getUserByUsername(username);
-    if (existingUsername) {
-      throw new Error("Username is already registered.");
-    }
-
-    const ownerId = generateId();
-    const now = getCurrentTime();
-
-    await turso.execute({
-      sql: `
-      INSERT INTO users (
-        id,
-        auth_provider_user_id,
-        email,
-        email_lookup,
-        username,
-        username_lookup,
-        role,
-        status,
-        created_at,
-        updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, 'owner', 'active', ?, ?)
-    `,
-      args: [
-        ownerId,
-        authProviderUserId,
-        email,
-        emailLookup,
-        username,
-        usernameLookup,
-        now,
-        now,
-      ],
-    });
-
-    const createdOwner = await getUserById(ownerId);
-    return requireStoredUser(createdOwner, "Created owner was not found.");
+    return insertSignupProfile(
+      { authProviderUserId, email, username },
+      "owner",
+    );
   }
 
   /** Link successful auth signups to active project profiles with the fixed user role. */
@@ -242,59 +316,25 @@ export function createUserWriter(
 
     const email = requireValidEmail(input.email);
     const username = requireValidUsername(input.username);
-    const now = getCurrentTime();
 
-    const existingEmail = await turso.execute({
-      sql: "SELECT id FROM users WHERE email_lookup = ? LIMIT 1",
-      args: [toLookupValue(email)],
+    return insertSignupProfile({ authProviderUserId, email, username }, "user");
+  }
+
+  /** Check the committed profile before compensating for a failed signup. */
+  async function recoverFailedSignup(
+    authProviderUserId: string,
+  ): Promise<StoredUser | null> {
+    return withWriteTransaction(async (transaction) => {
+      const profile =
+        await createUserReader(transaction).getUserByAuthProviderId(
+          authProviderUserId,
+        );
+      if (profile) {
+        return profile;
+      }
+      await deleteAuthUser(transaction, authProviderUserId);
+      return null;
     });
-
-    if (existingEmail.rows.length > 0) {
-      throw new Error("Email is already registered.");
-    }
-
-    const existingUsername = await turso.execute({
-      sql: "SELECT id FROM users WHERE username_lookup = ? LIMIT 1",
-      args: [toLookupValue(username)],
-    });
-
-    if (existingUsername.rows.length > 0) {
-      throw new Error("Username is already registered.");
-    }
-
-    const userId = generateId();
-
-    await turso.execute({
-      sql: `
-      INSERT INTO users (
-        id,
-        auth_provider_user_id,
-        email,
-        email_lookup,
-        username,
-        username_lookup,
-        role,
-        status,
-        created_at,
-        updated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, 'user', 'active', ?, ?)
-    `,
-      args: [
-        userId,
-        authProviderUserId,
-        email,
-        toLookupValue(email),
-        username,
-        toLookupValue(username),
-        now,
-        now,
-      ],
-    });
-
-    const createdUser = await getUserById(userId);
-
-    return requireStoredUser(createdUser, "Created user was not found.");
   }
 
   /** Self-service username update; enforce validation and uniqueness. */
@@ -311,30 +351,38 @@ export function createUserWriter(
     const cleanedUsername = requireValidUsername(input.username);
     const usernameLookup = toLookupValue(cleanedUsername);
     const now = getCurrentTime();
-    const transaction = await turso.transaction("write");
 
-    try {
+    return withWriteTransaction(async (transaction) => {
       const existingUsername = await transaction.execute({
         sql: "SELECT id FROM users WHERE username_lookup = ? AND id != ? LIMIT 1",
         args: [usernameLookup, currentUser.id],
       });
 
       if (existingUsername.rows.length > 0) {
-        throw new Error("Username is already registered.");
+        throw new Error(USERNAME_TAKEN_MESSAGE);
       }
 
       const updatedProfile = await transaction.execute({
         sql: `
         UPDATE users
-        SET username = ?, username_lookup = ?, updated_at = ?
-        WHERE id = ? AND status = 'active'
+        SET username = ?, username_lookup = ?, updated_at = MAX(?, updated_at)
+        WHERE id = ? AND status = 'active' AND auth_provider_user_id IS ?
       `,
-        args: [cleanedUsername, usernameLookup, now, currentUser.id],
+        args: [
+          cleanedUsername,
+          usernameLookup,
+          now,
+          currentUser.id,
+          currentUser.auth_provider_user_id,
+        ],
       });
 
-      if (updatedProfile.rowsAffected !== 1) {
-        throw new Error("User account is not active.");
-      }
+      const updatedUser = await readChangedUser(
+        transaction,
+        currentUser.id,
+        updatedProfile.rowsAffected,
+        "User account is not active.",
+      );
 
       /* Keep the auth display name and project username in the same transaction. */
       if (currentUser.auth_provider_user_id) {
@@ -352,17 +400,48 @@ export function createUserWriter(
         }
       }
 
-      await transaction.commit();
-    } catch (error) {
-      await transaction.rollback();
-      throw error;
-    } finally {
-      transaction.close();
-    }
+      return updatedUser;
+    });
+  }
 
-    const updatedUser = await getUserById(currentUser.id);
+  async function writeUserStatus(
+    currentUser: StoredUser,
+    targetUser: StoredUser,
+    status: "active" | "disabled",
+  ): Promise<StoredUser> {
+    const now = getCurrentTime();
 
-    return requireStoredUser(updatedUser, "Updated user was not found.");
+    return withWriteTransaction(async (transaction) => {
+      await requireUnchangedUser(transaction, currentUser);
+      const result = await transaction.execute({
+        sql: `
+          UPDATE users
+          SET status = ?, updated_at = MAX(?, updated_at)
+          WHERE id = ? AND status = ? AND role = ? AND ${matchingRevision}
+            AND auth_provider_user_id IS ?
+        `,
+        args: [
+          status,
+          now,
+          targetUser.id,
+          targetUser.status,
+          targetUser.role,
+          targetUser.revision,
+          targetUser.auth_provider_user_id,
+        ],
+      });
+      const updatedUser = await readChangedUser(
+        transaction,
+        targetUser.id,
+        result.rowsAffected,
+      );
+
+      if (status === "disabled" && updatedUser.auth_provider_user_id) {
+        await revokeSessions(transaction, updatedUser.auth_provider_user_id);
+      }
+
+      return updatedUser;
+    });
   }
 
   /** Disable without releasing email or username reservations; reactivation remains possible. */
@@ -392,39 +471,7 @@ export function createUserWriter(
     }
 
     requireCanManageUser(currentUser, targetUser);
-
-    const now = getCurrentTime();
-    let statusChanged: boolean;
-
-    if (targetUser.auth_provider_user_id) {
-      statusChanged = await disableLinkedUserRecords({
-        authProviderUserId: targetUser.auth_provider_user_id,
-        projectUserId: targetUser.id,
-        expectedUpdatedAt: targetUser.updated_at,
-        disabledAt: now,
-      });
-    } else {
-      const updateResult = await turso.execute({
-        sql: `
-      UPDATE users
-      SET status = 'disabled', updated_at = ?
-      WHERE id = ?
-        AND status = 'active'
-        AND updated_at = ?
-    `,
-        args: [now, targetUser.id, targetUser.updated_at],
-      });
-
-      statusChanged = updateResult.rowsAffected === 1;
-    }
-
-    if (!statusChanged) {
-      throw new Error(USER_ACCOUNT_CHANGED_MESSAGE);
-    }
-
-    const disabledUser = await getUserById(targetUser.id);
-
-    return requireStoredUser(disabledUser, "Disabled user was not found.");
+    return writeUserStatus(currentUser, targetUser, "disabled");
   }
 
   /**
@@ -449,7 +496,7 @@ export function createUserWriter(
     }
 
     if (currentUser.id === targetUser.id && currentUser.role === "owner") {
-      throw new Error("Transfer ownership before deleting the owner account.");
+      throw new Error(OWNER_DELETION_MESSAGE);
     }
 
     requireCanManageUser(currentUser, targetUser);
@@ -457,32 +504,37 @@ export function createUserWriter(
     const now = getCurrentTime();
     const deletedEmailLookup = getDeletedEmailLookup(targetUser.id, now);
 
-    /* Delete linked auth and profile records atomically; legacy unlinked profiles need only a profile update. */
-    if (targetUser.auth_provider_user_id) {
-      await deleteLinkedUserRecords({
-        authProviderUserId: targetUser.auth_provider_user_id,
-        projectUserId: targetUser.id,
-        deletedEmailLookup,
-        deletedAt: now,
-      });
-    } else {
-      await turso.execute({
+    return withWriteTransaction(async (transaction) => {
+      await requireUnchangedUser(transaction, currentUser);
+      const result = await transaction.execute({
         sql: `
-        UPDATE users
-        SET
-          auth_provider_user_id = NULL,
-          email_lookup = ?,
-          status = 'deleted',
-          updated_at = ?
-        WHERE id = ?
-      `,
-        args: [deletedEmailLookup, now, targetUser.id],
+          UPDATE users
+          SET auth_provider_user_id = NULL, email_lookup = ?, status = 'deleted',
+            updated_at = MAX(?, updated_at)
+          WHERE id = ? AND status = ? AND role = ? AND role <> 'owner'
+            AND ${matchingRevision} AND auth_provider_user_id IS ?
+        `,
+        args: [
+          deletedEmailLookup,
+          now,
+          targetUser.id,
+          targetUser.status,
+          targetUser.role,
+          targetUser.revision,
+          targetUser.auth_provider_user_id,
+        ],
       });
-    }
+      const deletedUser = await readChangedUser(
+        transaction,
+        targetUser.id,
+        result.rowsAffected,
+      );
 
-    const deletedUser = await getUserById(targetUser.id);
-
-    return requireStoredUser(deletedUser, "Deleted user was not found.");
+      if (targetUser.auth_provider_user_id) {
+        await deleteAuthUser(transaction, targetUser.auth_provider_user_id);
+      }
+      return deletedUser;
+    });
   }
 
   /** Reactivate disabled accounts only; deleted identities have released their auth links. */
@@ -506,24 +558,7 @@ export function createUserWriter(
     }
 
     requireCanManageUser(currentUser, targetUser);
-
-    const now = getCurrentTime();
-
-    await turso.execute({
-      sql: `
-      UPDATE users
-      SET status = 'active', updated_at = ?
-      WHERE id = ?
-    `,
-      args: [now, targetUser.id],
-    });
-
-    const reactivatedUser = await getUserById(targetUser.id);
-
-    return requireStoredUser(
-      reactivatedUser,
-      "Reactivated user was not found.",
-    );
+    return writeUserStatus(currentUser, targetUser, "active");
   }
 
   /** Transfer ownership atomically: demote the current owner to admin and promote the active target. */
@@ -554,32 +589,49 @@ export function createUserWriter(
 
     const now = getCurrentTime();
 
-    /* Batch both role changes so a failure preserves the current owner. */
-    await turso.batch(
-      [
-        {
-          sql: `
+    return withWriteTransaction(async (transaction) => {
+      const demotion = await transaction.execute({
+        sql: `
           UPDATE users
-          SET role = 'admin', updated_at = ?
+          SET role = 'admin', updated_at = MAX(?, updated_at)
           WHERE id = ?
+            AND role = 'owner'
+            AND status = 'active'
+            AND ${matchingRevision}
         `,
-          args: [now, currentOwner.id],
-        },
-        {
-          sql: `
+        args: [now, currentOwner.id, currentOwner.revision],
+      });
+
+      if (demotion.rowsAffected !== 1) {
+        throw new Error(USER_ACCOUNT_CHANGED_MESSAGE);
+      }
+
+      const promotion = await transaction.execute({
+        sql: `
           UPDATE users
-          SET role = 'owner', updated_at = ?
+          SET role = 'owner', updated_at = MAX(?, updated_at)
           WHERE id = ?
+            AND role = ?
+            AND status = 'active'
+            AND ${matchingRevision}
         `,
-          args: [now, targetUser.id],
-        },
-      ],
-      "write",
-    );
+        args: [now, targetUser.id, targetUser.role, targetUser.revision],
+      });
 
-    const newOwner = await getUserById(targetUser.id);
+      const newOwner = await readChangedUser(
+        transaction,
+        targetUser.id,
+        promotion.rowsAffected,
+      );
+      if (
+        !newOwner.auth_provider_user_id ||
+        !(await hasPasswordLogin(transaction, newOwner.auth_provider_user_id))
+      ) {
+        throw new Error(OWNER_LOGIN_REQUIRED_MESSAGE);
+      }
 
-    return requireStoredUser(newOwner, "New owner was not found.");
+      return newOwner;
+    });
   }
 
   /** Owner-only role changes for active non-owner accounts; ownership uses transferOwnership. */
@@ -606,29 +658,36 @@ export function createUserWriter(
       throw new Error("Use ownership transfer to change the owner.");
     }
 
-    if (targetUser.role === input.targetRole) {
-      return targetUser;
-    }
+    return withWriteTransaction(async (transaction) => {
+      await requireUnchangedUser(transaction, currentOwner);
+      if (targetUser.role === input.targetRole) {
+        await requireUnchangedUser(transaction, targetUser);
+        return targetUser;
+      }
 
-    const now = getCurrentTime();
+      const result = await transaction.execute({
+        sql: `
+          UPDATE users
+          SET role = ?, updated_at = MAX(?, updated_at)
+          WHERE id = ? AND status = 'active' AND role = ? AND ${matchingRevision}
+        `,
+        args: [
+          input.targetRole,
+          getCurrentTime(),
+          targetUser.id,
+          targetUser.role,
+          targetUser.revision,
+        ],
+      });
 
-    await turso.execute({
-      sql: `
-      UPDATE users
-      SET role = ?, updated_at = ?
-      WHERE id = ?
-    `,
-      args: [input.targetRole, now, targetUser.id],
+      return readChangedUser(transaction, targetUser.id, result.rowsAffected);
     });
-
-    const updatedUser = await getUserById(targetUser.id);
-
-    return requireStoredUser(updatedUser, "Updated user was not found.");
   }
 
   return Object.freeze({
     createOrLinkOwnerAfterSignup,
     createNormalUserAfterSignup,
+    recoverFailedSignup,
     updateUsername,
     disableUser,
     deleteUser,

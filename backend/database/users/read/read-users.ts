@@ -57,7 +57,7 @@ export function createUserReader(database: UserReadDatabase): UserReader {
     }
 
     const result = await database.execute({
-      sql: "SELECT * FROM users WHERE id = ? LIMIT 1",
+      sql: "SELECT * FROM users_with_revision WHERE id = ? LIMIT 1",
       args: [cleanedUserId],
     });
 
@@ -74,7 +74,7 @@ export function createUserReader(database: UserReadDatabase): UserReader {
     }
 
     const result = await database.execute({
-      sql: "SELECT * FROM users WHERE auth_provider_user_id = ? LIMIT 1",
+      sql: "SELECT * FROM users_with_revision WHERE auth_provider_user_id = ? LIMIT 1",
       args: [cleanedAuthProviderUserId],
     });
 
@@ -83,7 +83,7 @@ export function createUserReader(database: UserReadDatabase): UserReader {
 
   async function getOwner(): Promise<StoredUser | null> {
     const result = await database.execute(
-      "SELECT * FROM users WHERE role = 'owner' LIMIT 1",
+      "SELECT * FROM users_with_revision WHERE role = 'owner' LIMIT 1",
     );
 
     return parseOptionalStoredUser(result.rows[0]);
@@ -101,7 +101,7 @@ export function createUserReader(database: UserReadDatabase): UserReader {
   async function getUserByEmail(email: string): Promise<StoredUser | null> {
     const cleanedEmail = requireValidEmail(email);
     const result = await database.execute({
-      sql: "SELECT * FROM users WHERE email_lookup = ? LIMIT 1",
+      sql: "SELECT * FROM users_with_revision WHERE email_lookup = ? LIMIT 1",
       args: [toLookupValue(cleanedEmail)],
     });
 
@@ -113,7 +113,7 @@ export function createUserReader(database: UserReadDatabase): UserReader {
   ): Promise<StoredUser | null> {
     const cleanedUsername = requireValidUsername(username);
     const result = await database.execute({
-      sql: "SELECT * FROM users WHERE username_lookup = ? LIMIT 1",
+      sql: "SELECT * FROM users_with_revision WHERE username_lookup = ? LIMIT 1",
       args: [toLookupValue(cleanedUsername)],
     });
 
@@ -134,7 +134,7 @@ export function createUserReader(database: UserReadDatabase): UserReader {
     const result = await database.execute({
       sql: `
         SELECT *
-        FROM users
+        FROM users_with_revision
         WHERE email_lookup LIKE ? ESCAPE '\\'
            OR username_lookup LIKE ? ESCAPE '\\'
         ORDER BY email_lookup ASC

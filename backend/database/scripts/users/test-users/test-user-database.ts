@@ -4,12 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { createAdministrationManagement } from "../../../../authentication/administration-management";
 import type { UserDatabaseTestContext } from "./test-user-context";
+import { assert } from "./test-user-helpers";
+import { testUserChangeConcurrency } from "./test-user-concurrency";
 import {
   testAccountDeletion,
   testDisableFailureSafety,
   testDisableAndReactivate,
-  testProjectDeletionFailureSafety,
+  testLinkedDeletionRollback,
   testUnlinkedProfileDeletion,
 } from "./test-user-lifecycle";
 import { testOwnerSetup } from "./test-owner-setup";
@@ -17,7 +20,9 @@ import { testAccountManagement } from "./test-account-management";
 import { testUserReads } from "./test-user-reads";
 import { testRolesAndOwnershipTransfer } from "./test-user-roles";
 import {
+  testCommittedSignupRecovery,
   testFailedSignupRecovery,
+  testInvalidSignupProfileRollback,
   testNormalSignupAndProfile,
 } from "./test-user-signup";
 
@@ -48,6 +53,7 @@ export async function runUserDatabaseTests(): Promise<void> {
     await runProjectMigrationsScript();
     await runProjectMigrationsScript();
     await runBetterAuthMigrationsScript();
+    await runBetterAuthMigrationsScript();
 
     const [
       { auth },
@@ -77,10 +83,26 @@ export async function runUserDatabaseTests(): Promise<void> {
     };
 
     const owner = await testOwnerSetup(context);
+    const adminStatusInput = createAdministrationManagement({
+      userReader,
+      userWriter,
+    }).endpoints.updateAdministrativeUserStatus.options.body;
+    assert(
+      adminStatusInput.parse({
+        targetUserId: ` ${owner.id} `,
+        status: "disabled",
+      }).targetUserId === owner.id &&
+        !adminStatusInput.safeParse({ targetUserId: "   ", status: "disabled" })
+          .success,
+      "admin status requests should validate and compare a normalized user ID",
+    );
     await testAccountManagement(context, owner);
     await testFailedSignupRecovery(context);
+    await testCommittedSignupRecovery(context);
+    await testInvalidSignupProfileRollback(context);
     const normalUser = await testNormalSignupAndProfile(context, owner);
     await testDisableFailureSafety(context, owner);
+    await testUserChangeConcurrency(context, owner);
     await testDisableAndReactivate(context, owner, normalUser);
     await testUserReads(context, normalUser);
     const newOwner = await testRolesAndOwnershipTransfer(
@@ -88,7 +110,7 @@ export async function runUserDatabaseTests(): Promise<void> {
       owner,
       normalUser,
     );
-    await testProjectDeletionFailureSafety(context, newOwner);
+    await testLinkedDeletionRollback(context, newOwner);
     await testUnlinkedProfileDeletion(context, newOwner);
     await testAccountDeletion(context, newOwner);
 
