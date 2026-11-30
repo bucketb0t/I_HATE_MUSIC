@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { TEST_OWNER } from "./fixtures/owner";
 
 const projectRoot = process.cwd();
 const testResultsRoot = resolve(projectRoot, "test-results");
@@ -32,17 +33,25 @@ async function main(): Promise<void> {
   process.env.BETTER_AUTH_SECRET =
     "earth-in-sound-e2e-secret-at-least-thirty-two-characters";
   process.env.BETTER_AUTH_URL = `http://localhost:${serverPort}`;
+  process.env.LOCAL_OWNER_EMAIL = TEST_OWNER.email;
+  process.env.LOCAL_OWNER_USERNAME = TEST_OWNER.username;
+  process.env.LOCAL_OWNER_PASSWORD = TEST_OWNER.password;
   process.env.SILENCE_AUTHENTICATION_LOGS = "true";
   process.env.NEXT_TELEMETRY_DISABLED = "1";
 
-  const [{ runProjectMigrationsScript }, { runBetterAuthMigrationsScript }] =
-    await Promise.all([
-      import("../../backend/database/scripts/run-project-migrations/run-project-migrations"),
-      import("../../backend/database/scripts/auth/run-better-auth-migrations/run-better-auth-migrations"),
-    ]);
+  const [
+    { runProjectMigrationsScript },
+    { runBetterAuthMigrationsScript },
+    { runCreateOwnerScript },
+  ] = await Promise.all([
+    import("../../backend/database/scripts/run-project-migrations/run-project-migrations"),
+    import("../../backend/database/scripts/auth/run-better-auth-migrations/run-better-auth-migrations"),
+    import("../../backend/database/scripts/users/create-owner/create-owner"),
+  ]);
 
   await runProjectMigrationsScript();
   await runBetterAuthMigrationsScript();
+  await runCreateOwnerScript();
 
   const { betterAuthDatabase, turso } =
     await import("../../backend/database/database-module");
