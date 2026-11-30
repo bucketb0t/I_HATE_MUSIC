@@ -69,3 +69,12 @@ export function assertThrowsWithMessage(
 
   throw new Error(`Test failed: ${failureMessage}`);
 }
+export function sessionHeaders(response: Response): Headers {
+  const cookies = response.headers
+    .getSetCookie()
+    .map((cookie) => cookie.split(";")[0]);
+  return new Headers({
+    cookie: cookies.join("; "),
+    origin: "http://localhost:3000",
+  });
+}

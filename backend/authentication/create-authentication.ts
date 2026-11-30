@@ -20,6 +20,7 @@ import {
   toLookupValue,
 } from "@/backend/database/users/validation/validate-user-input";
 import { createAccountManagement } from "./account-management";
+import { createAdministrationManagement } from "./administration-management";
 import type { OwnerSetupContext } from "@/backend/ownership/owner-setup-context";
 
 type AuthenticationDatabase = NonNullable<
@@ -39,15 +40,22 @@ export interface AuthenticationDependencies {
   ownerSetupContext: OwnerSetupContext;
   userReader: Pick<
     UserReader,
-    "getUserByAuthProviderId" | "getUserByEmail" | "getUserByUsername"
+    | "getUserByAuthProviderId"
+    | "getUserByEmail"
+    | "getUserByUsername"
+    | "searchUsers"
   >;
   userWriter: Pick<
     UserWriter,
     | "createNormalUserAfterSignup"
     | "createOrLinkOwnerAfterSignup"
     | "recoverFailedSignup"
-    | "deleteUser"
+    | "closeConfirmedAccount"
     | "updateUsername"
+    | "disableUser"
+    | "reactivateUser"
+    | "setUserRole"
+    | "transferConfirmedOwnership"
   >;
 }
 
@@ -77,6 +85,7 @@ export function createAuthentication(dependencies: AuthenticationDependencies) {
     },
     secret: configuration.secret,
     database,
+    rateLimit: { storage: "database" },
     emailAndPassword: {
       enabled: true,
       minPasswordLength: PASSWORD_MIN_LENGTH,
@@ -233,6 +242,7 @@ export function createAuthentication(dependencies: AuthenticationDependencies) {
     },
     plugins: [
       createAccountManagement({ userReader, userWriter }),
+      createAdministrationManagement({ userReader, userWriter }),
       nextCookies(),
     ],
   });

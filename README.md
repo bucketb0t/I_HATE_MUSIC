@@ -41,4 +41,10 @@ browser interactions, responsive layouts, and the production build.
 
 The browser authentication tests use a disposable local database under
 `test-results`, so they never create accounts in the configured development or
-production database.
+production database. The production build does not connect to the database, so
+GitHub verification needs no production credentials.
+
+For a new database, run `npm run database:setup`. When an existing deployment
+needs only the Better Auth schema update (including the rate-limit table), run
+`npm run database:migrate:auth` against the intended database before deploying.
+This does not run owner setup.

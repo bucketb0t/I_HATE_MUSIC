@@ -57,6 +57,8 @@ export function useVideoAudioContinuity({
   videoTabIsActive,
   youtubePlayerRef,
 }: UseVideoAudioContinuityOptions): VideoAudioContinuity {
+  const backgroundAudioConsentRef = useRef(false);
+  const backgroundAudioOperationRef = useRef<AbortController | null>(null);
   const backgroundAudioStandbyRef = useRef(false);
   const backgroundAudioWasPreparedRef = useRef(false);
   const shouldResumeVideoFromAudioRef = useRef(false);
@@ -82,9 +84,22 @@ export function useVideoAudioContinuity({
     audioRef.current?.pause();
   }, [audioRef]);
 
+  const cancelBackgroundAudioOperation = useCallback((): void => {
+    backgroundAudioOperationRef.current?.abort();
+    backgroundAudioOperationRef.current = null;
+  }, []);
+
+  const beginBackgroundAudioOperation = useCallback((): AbortSignal => {
+    cancelBackgroundAudioOperation();
+    const operation = new AbortController();
+    backgroundAudioOperationRef.current = operation;
+    return operation.signal;
+  }, [cancelBackgroundAudioOperation]);
+
   const cancelVideoToAudioHandoff = useCallback((): void => {
     shouldResumeVideoFromAudioRef.current = false;
-  }, []);
+    cancelBackgroundAudioOperation();
+  }, [cancelBackgroundAudioOperation]);
 
   const clearAudioToVideoResumeTimers = useCallback((): void => {
     if (audioToVideoOverlapTimeoutRef.current !== null) {
@@ -121,6 +136,7 @@ export function useVideoAudioContinuity({
   }, [audioRef, clearAudioToVideoResumeTimers]);
 
   const stopBackgroundAudioStandby = useCallback((): void => {
+    cancelBackgroundAudioOperation();
     cancelAudioToVideoResume();
     backgroundAudioStandbyRef.current = false;
 
@@ -129,7 +145,7 @@ export function useVideoAudioContinuity({
 
     audioElement.pause();
     audioElement.muted = false;
-  }, [audioRef, cancelAudioToVideoResume]);
+  }, [audioRef, cancelAudioToVideoResume, cancelBackgroundAudioOperation]);
 
   const resetVideoContinuityState = useCallback((): void => {
     cancelVideoToAudioHandoff();
@@ -137,8 +153,8 @@ export function useVideoAudioContinuity({
     stopBackgroundAudioStandby();
   }, [cancelVideoToAudioHandoff, stopBackgroundAudioStandby]);
 
-  const prepareBackgroundAudioForHandoff =
-    useCallback(async (): Promise<boolean> => {
+  const prepareBackgroundAudioForHandoff = useCallback(
+    async (signal: AbortSignal): Promise<boolean> => {
       const audioElement = audioRef.current;
       if (!audioElement || !audioUrl) {
         setBackgroundAudioError("This episode does not have background audio.");
@@ -156,6 +172,8 @@ export function useVideoAudioContinuity({
         }
 
         await audioElement.play();
+        if (signal.aborted) return false;
+
         audioElement.pause();
 
         if (Number.isFinite(previousTime)) {
@@ -166,61 +184,67 @@ export function useVideoAudioContinuity({
         setBackgroundAudioError("");
         return true;
       } catch {
+        if (signal.aborted) return false;
+
         backgroundAudioWasPreparedRef.current = false;
         setBackgroundAudioError(
           "Background audio could not be prepared. Play the audio once, then allow handoff again.",
         );
         return false;
       } finally {
-        audioElement.muted = previousMuted;
-      }
-    }, [audioRef, audioUrl]);
-
-  const startBackgroundAudioStandby = useCallback(
-    async (consentIsAvailable = backgroundAudioConsentGiven): Promise<void> => {
-      if (
-        !backgroundAudioStandbyIsSupported ||
-        !consentIsAvailable ||
-        !hasVideo ||
-        !videoTabIsActive ||
-        !audioUrl ||
-        document.hidden
-      ) {
-        return;
-      }
-
-      const audioElement = audioRef.current;
-      const youtubePlayer = youtubePlayerRef.current;
-      if (!audioElement || !youtubePlayer) return;
-
-      const videoTimestamp = youtubePlayer.getCurrentTime();
-
-      try {
-        audioElement.preload = "auto";
-        audioElement.muted = true;
-        seekAudioToTimestamp(audioElement, videoTimestamp);
-        await audioElement.play();
-
-        backgroundAudioStandbyRef.current = true;
-        backgroundAudioWasPreparedRef.current = true;
-        setBackgroundAudioError("");
-      } catch {
-        backgroundAudioStandbyRef.current = false;
-        setBackgroundAudioError(
-          "Background audio could not stay ready. It will still try to switch when the page is hidden.",
-        );
+        if (!signal.aborted) audioElement.muted = previousMuted;
       }
     },
-    [
-      audioRef,
-      audioUrl,
-      backgroundAudioConsentGiven,
-      backgroundAudioStandbyIsSupported,
-      hasVideo,
-      videoTabIsActive,
-      youtubePlayerRef,
-    ],
+    [audioRef, audioUrl],
   );
+
+  const startBackgroundAudioStandby = useCallback(async (): Promise<void> => {
+    if (
+      !backgroundAudioStandbyIsSupported ||
+      !backgroundAudioConsentRef.current ||
+      !backgroundAudioWasPreparedRef.current ||
+      !hasVideo ||
+      !videoTabIsActive ||
+      !audioUrl ||
+      document.hidden
+    ) {
+      return;
+    }
+
+    const audioElement = audioRef.current;
+    const youtubePlayer = youtubePlayerRef.current;
+    if (!audioElement || !youtubePlayer) return;
+
+    const signal = beginBackgroundAudioOperation();
+    const videoTimestamp = youtubePlayer.getCurrentTime();
+
+    try {
+      audioElement.preload = "auto";
+      audioElement.muted = true;
+      seekAudioToTimestamp(audioElement, videoTimestamp);
+      await audioElement.play();
+      if (signal.aborted) return;
+
+      backgroundAudioStandbyRef.current = true;
+      backgroundAudioWasPreparedRef.current = true;
+      setBackgroundAudioError("");
+    } catch {
+      if (signal.aborted) return;
+
+      backgroundAudioStandbyRef.current = false;
+      setBackgroundAudioError(
+        "Background audio could not stay ready. It will still try to switch when the page is hidden.",
+      );
+    }
+  }, [
+    audioRef,
+    audioUrl,
+    backgroundAudioStandbyIsSupported,
+    beginBackgroundAudioOperation,
+    hasVideo,
+    videoTabIsActive,
+    youtubePlayerRef,
+  ]);
 
   const syncBackgroundAudioStandby = useCallback((): void => {
     if (!backgroundAudioStandbyRef.current || document.hidden) return;
@@ -247,28 +271,32 @@ export function useVideoAudioContinuity({
   const changeBackgroundAudioConsent = useCallback(
     async (consentGiven: boolean): Promise<void> => {
       cancelVideoToAudioHandoff();
+      backgroundAudioConsentRef.current = consentGiven;
+      backgroundAudioWasPreparedRef.current = false;
+      setBackgroundAudioConsentGiven(consentGiven);
       setBackgroundAudioError("");
 
       if (!consentGiven) {
-        setBackgroundAudioConsentGiven(false);
-        backgroundAudioWasPreparedRef.current = false;
         stopBackgroundAudioStandby();
         return;
       }
 
-      setBackgroundAudioConsentGiven(true);
-      const audioWasPrepared = await prepareBackgroundAudioForHandoff();
+      const signal = beginBackgroundAudioOperation();
+      const audioWasPrepared = await prepareBackgroundAudioForHandoff(signal);
+      if (signal.aborted) return;
 
       if (!audioWasPrepared) {
+        backgroundAudioConsentRef.current = false;
         setBackgroundAudioConsentGiven(false);
         return;
       }
 
       if (videoWasPlayingRef.current) {
-        void startBackgroundAudioStandby(true);
+        void startBackgroundAudioStandby();
       }
     },
     [
+      beginBackgroundAudioOperation,
       cancelVideoToAudioHandoff,
       prepareBackgroundAudioForHandoff,
       startBackgroundAudioStandby,
@@ -332,12 +360,14 @@ export function useVideoAudioContinuity({
     if (!videoContinuityIsEnabled) return;
 
     const switchVideoToBackgroundAudio = (): void => {
+      if (!backgroundAudioConsentRef.current) return;
+
       const audioElement = audioRef.current;
       const youtubePlayer = youtubePlayerRef.current;
       if (!audioElement || !youtubePlayer) return;
 
       /* Deduplicate visibilitychange and pagehide transitions. */
-      if (shouldResumeVideoFromAudioRef.current && !audioElement.paused) return;
+      if (shouldResumeVideoFromAudioRef.current) return;
 
       const videoWasPlaying =
         videoWasPlayingRef.current ||
@@ -346,6 +376,7 @@ export function useVideoAudioContinuity({
       shouldResumeVideoFromAudioRef.current = videoWasPlaying;
       if (!videoWasPlaying) return;
 
+      const signal = beginBackgroundAudioOperation();
       const videoTimestamp = youtubePlayer.getCurrentTime();
       logMediaSwitch(
         "video",
@@ -370,13 +401,15 @@ export function useVideoAudioContinuity({
         return;
       }
 
-      void playAudioFromTimestamp(audioElement, videoTimestamp)
+      void playAudioFromTimestamp(audioElement, videoTimestamp, signal)
         .then(() => {
-          if (shouldResumeVideoFromAudioRef.current) {
+          if (!signal.aborted) {
             youtubePlayer.pauseVideo();
           }
         })
         .catch(() => {
+          if (signal.aborted) return;
+
           cancelVideoToAudioHandoff();
           setBackgroundAudioError(
             backgroundAudioWasPreparedRef.current
@@ -397,6 +430,8 @@ export function useVideoAudioContinuity({
       }
 
       cancelVideoToAudioHandoff();
+      if (audioElement.paused) return;
+
       audioToVideoResumeIsPendingRef.current = true;
       clearAudioToVideoResumeTimers();
       logMediaSwitch(
@@ -437,6 +472,7 @@ export function useVideoAudioContinuity({
     };
   }, [
     audioRef,
+    beginBackgroundAudioOperation,
     cancelAudioToVideoResume,
     cancelVideoToAudioHandoff,
     clearAudioToVideoResumeTimers,
@@ -445,12 +481,19 @@ export function useVideoAudioContinuity({
     youtubePlayerRef,
   ]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const audioElement = audioRef.current;
+    return () => {
+      cancelBackgroundAudioOperation();
       clearAudioToVideoResumeTimers();
-    },
-    [clearAudioToVideoResumeTimers],
-  );
+      audioElement?.pause();
+    };
+  }, [
+    audioRef,
+    audioUrl,
+    cancelBackgroundAudioOperation,
+    clearAudioToVideoResumeTimers,
+  ]);
 
   const stopHiddenHandoffIfUserPausedAudio = useCallback((): void => {
     if (!document.hidden) return;

@@ -9,7 +9,7 @@ import {
 /** Test protected owner setup, auth linking, and self-management restrictions. */
 export async function testOwnerSetup(
   context: UserDatabaseTestContext,
-): Promise<StoredUser> {
+): Promise<{ owner: StoredUser; password: string }> {
   const {
     auth,
     authContext,
@@ -103,5 +103,5 @@ export async function testOwnerSetup(
     "the owner should not be able to disable themselves",
   );
 
-  return owner;
+  return { owner, password: ownerPassword };
 }

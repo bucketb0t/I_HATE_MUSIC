@@ -14,9 +14,37 @@ import type {
   UserStatus,
 } from "@/backend/database/users/read/read-users";
 import {
+  OWNER_LOGIN_REQUIRED_MESSAGE,
+  PASSWORD_SESSION_CHANGED_MESSAGE,
   USER_ACCOUNT_CHANGED_MESSAGE,
   type UserWriter,
 } from "@/backend/database/users/write/write-users";
+import { PASSWORD_MAX_LENGTH } from "@/shared/account-policy";
+
+const targetUserIdSchema = z.string().trim().min(1).max(128);
+const administratorRequiredMessage = "Administrator access is required.";
+const ownerRequiredMessage = "Owner access is required.";
+
+type AdministrativeErrorStatus =
+  "BAD_REQUEST" | "FORBIDDEN" | "NOT_FOUND" | "CONFLICT";
+
+const administrativeWriteErrors = new Map<string, AdministrativeErrorStatus>([
+  [USER_ACCOUNT_CHANGED_MESSAGE, "CONFLICT"],
+  [PASSWORD_SESSION_CHANGED_MESSAGE, "CONFLICT"],
+  ["Target user was not found.", "NOT_FOUND"],
+  ["Current user was not found.", "FORBIDDEN"],
+  ["Current owner was not found.", "FORBIDDEN"],
+  ["User account is not active.", "FORBIDDEN"],
+  ["You do not have permission to manage this user.", "FORBIDDEN"],
+  ["Only the owner can change user roles.", "FORBIDDEN"],
+  ["Only the owner can transfer ownership.", "FORBIDDEN"],
+  ["Deleted users cannot be disabled.", "BAD_REQUEST"],
+  ["Only active users can be disabled.", "BAD_REQUEST"],
+  ["Only disabled users can be reactivated.", "BAD_REQUEST"],
+  ["Use ownership transfer to change the owner.", "BAD_REQUEST"],
+  ["Ownership is already assigned to this user.", "BAD_REQUEST"],
+  [OWNER_LOGIN_REQUIRED_MESSAGE, "BAD_REQUEST"],
+]);
 
 export interface AdministrativeUserSummary {
   id: string;
@@ -33,7 +61,10 @@ export interface AdministrationManagementDependencies {
   userReader: Pick<UserReader, "getUserByAuthProviderId" | "searchUsers">;
   userWriter: Pick<
     UserWriter,
-    "disableUser" | "reactivateUser" | "setUserRole" | "transferOwnership"
+    | "disableUser"
+    | "reactivateUser"
+    | "setUserRole"
+    | "transferConfirmedOwnership"
   >;
 }
 
@@ -51,10 +82,24 @@ export async function requireAdministrativeUser(
     currentUser.role === "user"
   ) {
     throw new APIError("FORBIDDEN", {
-      message: "Administrator access is required.",
+      message: administratorRequiredMessage,
     });
   }
 
+  return currentUser;
+}
+
+async function requireAdministrativeOwner(
+  userReader: Pick<UserReader, "getUserByAuthProviderId">,
+  authProviderUserId: string,
+): Promise<StoredUser> {
+  const currentUser = await requireAdministrativeUser(
+    userReader,
+    authProviderUserId,
+  );
+  if (currentUser.role !== "owner") {
+    throw new APIError("FORBIDDEN", { message: ownerRequiredMessage });
+  }
   return currentUser;
 }
 
@@ -72,6 +117,25 @@ export function toAdministrativeUserSummary(
     createdAt: user.created_at,
     updatedAt: user.updated_at,
   };
+}
+
+async function writeAdministrativeUser(
+  write: () => Promise<StoredUser>,
+  logger: { error(message: string, error: unknown): void },
+  failureMessage: string,
+): Promise<{ user: AdministrativeUserSummary }> {
+  try {
+    return { user: toAdministrativeUserSummary(await write()) };
+  } catch (error) {
+    if (error instanceof Error) {
+      const status = administrativeWriteErrors.get(error.message);
+      if (status) {
+        throw new APIError(status, { message: error.message });
+      }
+    }
+    logger.error(failureMessage, error);
+    throw new APIError("INTERNAL_SERVER_ERROR", { message: failureMessage });
+  }
 }
 
 /** Create protected administrative account endpoints. */
@@ -93,6 +157,17 @@ export function createAdministrationManagement(
         pathMatcher: (path) => path === "/administration/users/status",
         window: 60,
         max: 10,
+      },
+      {
+        pathMatcher: (path) => path === "/administration/users/role",
+        window: 60,
+        max: 10,
+      },
+      {
+        pathMatcher: (path) =>
+          path === "/administration/users/transfer-ownership",
+        window: 300,
+        max: 5,
       },
     ],
 
@@ -134,7 +209,7 @@ export function createAdministrationManagement(
           method: "POST",
           body: z
             .object({
-              targetUserId: z.string().trim().min(1).max(128),
+              targetUserId: targetUserIdSchema,
               status: z.enum(["active", "disabled"]),
             })
             .strict(),
@@ -152,78 +227,110 @@ export function createAdministrationManagement(
             });
           }
 
-          try {
-            const updatedUser =
+          const result = await writeAdministrativeUser(
+            () =>
               context.body.status === "disabled"
-                ? await userWriter.disableUser({
+                ? userWriter.disableUser({
                     currentUserId: currentUser.id,
                     targetUserId: context.body.targetUserId,
                   })
-                : await userWriter.reactivateUser({
+                : userWriter.reactivateUser({
                     currentUserId: currentUser.id,
                     targetUserId: context.body.targetUserId,
-                  });
+                  }),
+            context.context.logger,
+            "Could not update the user status. Please try again.",
+          );
+          context.setHeader("Cache-Control", "no-store");
+          return context.json(result);
+        },
+      ),
 
-            context.setHeader("Cache-Control", "no-store");
+      updateAdministrativeUserRole: createAuthEndpoint(
+        "/administration/users/role",
+        {
+          method: "POST",
+          body: z
+            .object({
+              targetUserId: targetUserIdSchema,
+              role: z.enum(["admin", "user"]),
+            })
+            .strict(),
+          use: [sensitiveSessionMiddleware],
+        },
+        async (context) => {
+          const owner = await requireAdministrativeOwner(
+            userReader,
+            context.context.session.user.id,
+          );
+          const result = await writeAdministrativeUser(
+            () =>
+              userWriter.setUserRole({
+                currentOwnerId: owner.id,
+                targetUserId: context.body.targetUserId,
+                targetRole: context.body.role,
+              }),
+            context.context.logger,
+            "Could not update the user role. Please try again.",
+          );
+          context.setHeader("Cache-Control", "no-store");
+          return context.json(result);
+        },
+      ),
 
-            return context.json({
-              user: toAdministrativeUserSummary(updatedUser),
-            });
-          } catch (error) {
-            if (
-              error instanceof Error &&
-              error.message === USER_ACCOUNT_CHANGED_MESSAGE
-            ) {
-              throw new APIError("CONFLICT", {
-                message: error.message,
-              });
-            }
-
-            if (
-              error instanceof Error &&
-              error.message === "Target user was not found."
-            ) {
-              throw new APIError("NOT_FOUND", {
-                message: error.message,
-              });
-            }
-
-            if (
-              error instanceof Error &&
-              (error.message === "Current user was not found." ||
-                error.message === "User account is not active." ||
-                error.message ===
-                  "You do not have permission to manage this user.")
-            ) {
-              throw new APIError("FORBIDDEN", {
-                message:
-                  error.message ===
-                  "You do not have permission to manage this user."
-                    ? error.message
-                    : "Administrator access is required.",
-              });
-            }
-
-            if (
-              error instanceof Error &&
-              (error.message === "Deleted users cannot be disabled." ||
-                error.message === "Only active users can be disabled." ||
-                error.message === "Only disabled users can be reactivated.")
-            ) {
-              throw new APIError("BAD_REQUEST", {
-                message: error.message,
-              });
-            }
-
-            context.context.logger.error(
-              "Administrative user status update failed.",
-              error,
+      transferAdministrativeOwnership: createAuthEndpoint(
+        "/administration/users/transfer-ownership",
+        {
+          method: "POST",
+          body: z
+            .object({
+              targetUserId: targetUserIdSchema,
+              currentPassword: z.string().min(1).max(PASSWORD_MAX_LENGTH),
+              confirmation: z.literal("TRANSFER"),
+            })
+            .strict(),
+          use: [sensitiveSessionMiddleware],
+        },
+        async (context) => {
+          const { user, session } = context.context.session;
+          const authUserId = user.id;
+          const owner = await requireAdministrativeOwner(
+            userReader,
+            authUserId,
+          );
+          const credential =
+            await context.context.internalAdapter.findCredentialAccount(
+              authUserId,
             );
-
-            throw new APIError("INTERNAL_SERVER_ERROR", {
-              message: "Could not update the user status. Please try again.",
-            });
+          const passwordHash = credential?.password;
+          if (
+            !credential ||
+            !passwordHash ||
+            !(await context.context.password.verify({
+              hash: passwordHash,
+              password: context.body.currentPassword,
+            }))
+          ) {
+            throw new APIError("BAD_REQUEST", { message: "Invalid password" });
           }
+
+          const result = await writeAdministrativeUser(
+            () =>
+              userWriter.transferConfirmedOwnership({
+                currentOwnerId: owner.id,
+                targetUserId: context.body.targetUserId,
+                proof: {
+                  authUserId,
+                  sessionId: session.id,
+                  credentialId: credential.id,
+                  passwordHash,
+                },
+              }),
+            context.context.logger,
+            "Could not transfer ownership. Please try again.",
+          );
+          context.setHeader("Cache-Control", "no-store");
+          return context.json(result);
         },
       ),
     },

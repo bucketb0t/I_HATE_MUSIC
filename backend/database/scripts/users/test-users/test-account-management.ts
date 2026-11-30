@@ -1,18 +1,13 @@
 import { betterAuth } from "better-auth";
 import type { StoredUser } from "../../../users/read/read-users";
+import { PASSWORD_SESSION_CHANGED_MESSAGE } from "../../../users/write/write-users";
 import type { UserDatabaseTestContext } from "./test-user-context";
-import { assert } from "./test-user-helpers";
+import {
+  assert,
+  assertRejectsWithMessage,
+  sessionHeaders,
+} from "./test-user-helpers";
 import { PASSWORD_WHITESPACE_MESSAGE } from "@/shared/account-policy";
-
-function sessionHeaders(response: Response): Headers {
-  const cookies = response.headers
-    .getSetCookie()
-    .map((cookie) => cookie.split(";")[0]);
-  return new Headers({
-    cookie: cookies.join("; "),
-    origin: "http://localhost:3000",
-  });
-}
 
 /** Test authenticated account endpoints, linked-name rollback, and protected closure. */
 export async function testAccountManagement(
@@ -298,6 +293,8 @@ export async function testAccountManagement(
     await turso.execute("DROP TRIGGER reject_account_closure_for_test");
   }
 
+  await testStaleAccountClosureProof(context, headers, profile.id, password);
+
   const closed = await request("/account/close", {
     currentPassword: password,
     confirmation: "DELETE",
@@ -338,7 +335,7 @@ export async function testAccountManagement(
   });
   const limited = betterAuth({
     ...auth.options,
-    rateLimit: { enabled: true, storage: "memory" },
+    rateLimit: { ...auth.options.rateLimit, enabled: true },
   });
   for (let attempt = 0; attempt < 6; attempt++) {
     const limitedHeaders = sessionHeaders(rateSession);
@@ -359,4 +356,78 @@ export async function testAccountManagement(
       "account closure should rate-limit repeated confirmation requests",
     );
   }
+}
+
+async function testStaleAccountClosureProof(
+  context: UserDatabaseTestContext,
+  headers: Headers,
+  currentUserId: string,
+  password: string,
+): Promise<void> {
+  const { auth, authContext, userReads, userWrites } = context;
+  const signedIn = await auth.api.getSession({ headers });
+  const profile = await userReads.getUserById(currentUserId);
+  assert(signedIn !== null && profile !== null, "closure fixture must exist");
+
+  const authUserId = signedIn.user.id;
+  const credential =
+    await authContext.internalAdapter.findCredentialAccount(authUserId);
+  assert(
+    typeof credential?.password === "string" && credential.password.length > 0,
+    "closure fixture must have a password",
+  );
+  const proof = {
+    authUserId,
+    credentialId: credential.id,
+    sessionId: signedIn.session.id,
+    passwordHash: credential.password,
+  };
+  const replacementHash = await authContext.password.hash(
+    "Replacement-fixture-password-123",
+  );
+
+  await authContext.internalAdapter.updatePassword(authUserId, replacementHash);
+  try {
+    await assertRejectsWithMessage(
+      () => userWrites.closeConfirmedAccount({ currentUserId, proof }),
+      PASSWORD_SESSION_CHANGED_MESSAGE,
+      "password rotation must invalidate closure proof",
+    );
+  } finally {
+    await authContext.internalAdapter.updatePassword(
+      authUserId,
+      proof.passwordHash,
+    );
+  }
+
+  const otherSignIn = await auth.api.signInEmail({
+    body: { email: signedIn.user.email, password },
+    asResponse: true,
+  });
+  const otherSession = await auth.api.getSession({
+    headers: sessionHeaders(otherSignIn),
+  });
+  assert(otherSession !== null, "a second session must exist");
+  await authContext.internalAdapter.deleteSession(otherSession.session.token);
+
+  await assertRejectsWithMessage(
+    () =>
+      userWrites.closeConfirmedAccount({
+        currentUserId,
+        proof: { ...proof, sessionId: otherSession.session.id },
+      }),
+    PASSWORD_SESSION_CHANGED_MESSAGE,
+    "session revocation must invalidate closure proof",
+  );
+  const currentProfile = await userReads.getUserById(currentUserId);
+  assert(
+    currentProfile?.status === "active" &&
+      currentProfile.revision === profile.revision,
+    "stale closure must leave the profile unchanged",
+  );
+  assert(
+    (await auth.api.getSession({ headers }))?.session.id ===
+      signedIn.session.id,
+    "stale closure must preserve other active sessions",
+  );
 }

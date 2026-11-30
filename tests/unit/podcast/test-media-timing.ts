@@ -57,4 +57,54 @@ export async function runMediaTimingTests(): Promise<void> {
     () => seekAudioToTimestamp(unseekableAudio, 10),
     "browser seek failures should be contained",
   );
+
+  await testPendingAudioHandoff();
+}
+
+async function testPendingAudioHandoff(): Promise<void> {
+  let playCount = 0;
+  let loadCount = 0;
+  const audio = Object.assign(new EventTarget(), {
+    currentTime: 0,
+    readyState: 0,
+    async play() {
+      playCount += 1;
+    },
+    load() {
+      loadCount += 1;
+    },
+  }) as unknown as HTMLAudioElement;
+
+  const successfulHandoff = playAudioFromTimestamp(audio, 10);
+  assert.equal(playCount, 0, "playback should wait for metadata");
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  await successfulHandoff;
+  assert.equal(audio.currentTime, 10);
+  assert.equal(playCount, 1);
+
+  const controller = new AbortController();
+  const cancelledHandoff = playAudioFromTimestamp(audio, 20, controller.signal);
+  controller.abort();
+  await cancelledHandoff;
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  assert.equal(audio.currentTime, 10, "cancelled handoff should not seek");
+  assert.equal(playCount, 1, "late metadata should not restart audio");
+
+  await playAudioFromTimestamp(audio, 30, controller.signal);
+  assert.equal(
+    loadCount,
+    2,
+    "already cancelled handoffs should not load audio",
+  );
+
+  const newController = new AbortController();
+  const replacedHandoff = playAudioFromTimestamp(
+    audio,
+    40,
+    newController.signal,
+  );
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  newController.abort();
+  await replacedHandoff;
+  assert.equal(playCount, 1, "cancellation should be checked after metadata");
 }

@@ -1,6 +1,12 @@
 "use client";
 
-import { useId, useState, type SubmitEvent } from "react";
+import {
+  useId,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type SubmitEvent,
+} from "react";
 import styles from "./EpisodeMediaTabs.module.css";
 import { useEpisodeMediaController } from "./useEpisodeMediaController";
 
@@ -16,10 +22,14 @@ export default function EpisodeMediaTabs({
   audioMimeType,
   audioUrl,
 }: EpisodeMediaTabsProps) {
+  const audioTabId = useId();
+  const videoTabId = useId();
   const audioPanelId = useId();
   const videoPanelId = useId();
   const videoInputId = useId();
   const backgroundAudioConsentId = useId();
+  const audioTabRef = useRef<HTMLButtonElement>(null);
+  const videoTabRef = useRef<HTMLButtonElement>(null);
   const [youtubeUrlInput, setYoutubeUrlInput] = useState("");
 
   const {
@@ -43,10 +53,36 @@ export default function EpisodeMediaTabs({
     loadVideoUrl(youtubeUrlInput);
   };
 
+  const handleTabKey = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)
+      return;
+
+    const { key } = event;
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return;
+
+    event.preventDefault();
+    const selectVideoTab =
+      key === "End" || (key !== "Home" && event.target === audioTabRef.current);
+    if (selectVideoTab) {
+      if (!videoTabIsActive) selectVideo();
+      videoTabRef.current?.focus();
+    } else {
+      if (!audioTabIsActive) selectAudio();
+      audioTabRef.current?.focus();
+    }
+  };
+
   return (
     <section className={styles.mediaTabs} aria-label="Episode media">
-      <div className={styles.tabList} role="tablist">
+      <div
+        className={styles.tabList}
+        role="tablist"
+        aria-label="Playback format"
+        onKeyDown={handleTabKey}
+      >
         <button
+          id={audioTabId}
+          ref={audioTabRef}
           type="button"
           className={`${styles.tabButton} ${
             audioTabIsActive ? styles.tabButtonActive : ""
@@ -54,12 +90,15 @@ export default function EpisodeMediaTabs({
           role="tab"
           aria-controls={audioPanelId}
           aria-selected={audioTabIsActive}
+          tabIndex={audioTabIsActive ? 0 : -1}
           onClick={selectAudio}
         >
           Audio
         </button>
 
         <button
+          id={videoTabId}
+          ref={videoTabRef}
           type="button"
           className={`${styles.tabButton} ${
             videoTabIsActive ? styles.tabButtonActive : ""
@@ -67,6 +106,7 @@ export default function EpisodeMediaTabs({
           role="tab"
           aria-controls={videoPanelId}
           aria-selected={videoTabIsActive}
+          tabIndex={videoTabIsActive ? 0 : -1}
           onClick={selectVideo}
         >
           Video
@@ -77,7 +117,9 @@ export default function EpisodeMediaTabs({
         id={audioPanelId}
         className={styles.mediaPanel}
         role="tabpanel"
+        aria-labelledby={audioTabId}
         hidden={!audioTabIsActive}
+        tabIndex={audioUrl ? undefined : 0}
       >
         {audioUrl ? (
           <audio
@@ -100,6 +142,7 @@ export default function EpisodeMediaTabs({
         id={videoPanelId}
         className={styles.mediaPanel}
         role="tabpanel"
+        aria-labelledby={videoTabId}
         hidden={!videoTabIsActive}
       >
         <form className={styles.videoSetup} onSubmit={loadVideo}>

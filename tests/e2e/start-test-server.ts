@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, rm } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const projectRoot = process.cwd();
 const testResultsRoot = resolve(projectRoot, "test-results");
@@ -56,12 +57,26 @@ async function main(): Promise<void> {
     "bin",
     "next",
   );
+  const feedFixtureModule = pathToFileURL(
+    resolve(projectRoot, "tests/e2e/fixtures/acast-feed.mjs"),
+  );
   const server = spawn(
     process.execPath,
     [nextCliPath, "dev", "-p", serverPort],
     {
       cwd: projectRoot,
-      env: process.env,
+      env: {
+        ...process.env,
+        EARTH_IN_SOUND_E2E: "1",
+        I_HATE_MUSIC_FEED_URL:
+          "https://podcast-fixture.invalid/i-hate-music.xml",
+        NODE_OPTIONS: [
+          process.env.NODE_OPTIONS,
+          `--import=${feedFixtureModule.href}`,
+        ]
+          .filter(Boolean)
+          .join(" "),
+      },
       stdio: "inherit",
     },
   );

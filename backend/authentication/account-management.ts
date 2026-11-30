@@ -16,6 +16,7 @@ import type {
 } from "@/backend/database/users/read/read-users";
 import {
   OWNER_DELETION_MESSAGE,
+  PASSWORD_SESSION_CHANGED_MESSAGE,
   USER_ACCOUNT_CHANGED_MESSAGE,
   USERNAME_TAKEN_MESSAGE,
   type UserWriter,
@@ -48,7 +49,7 @@ export interface AccountProfile {
 
 export interface AccountManagementDependencies {
   userReader: Pick<UserReader, "getUserByAuthProviderId" | "getUserByUsername">;
-  userWriter: Pick<UserWriter, "deleteUser" | "updateUsername">;
+  userWriter: Pick<UserWriter, "closeConfirmedAccount" | "updateUsername">;
 }
 
 /** Extend Better Auth so account endpoints share its origin, session, and rate checks. */
@@ -57,7 +58,7 @@ export function createAccountManagement(
 ) {
   const { getUserByAuthProviderId, getUserByUsername } =
     dependencies.userReader;
-  const { deleteUser, updateUsername } = dependencies.userWriter;
+  const { closeConfirmedAccount, updateUsername } = dependencies.userWriter;
   const usernameSignInIdentity = new AsyncLocalStorage<string>();
 
   async function requireAccountProfile(authUserId: string) {
@@ -263,9 +264,8 @@ export function createAccountManagement(
           use: [sensitiveSessionMiddleware],
         },
         async (ctx) => {
-          const profile = await requireAccountProfile(
-            ctx.context.session.user.id,
-          );
+          const { user, session } = ctx.context.session;
+          const profile = await requireAccountProfile(user.id);
           if (profile.role === "owner") {
             throw new APIError("FORBIDDEN", {
               message: OWNER_DELETION_MESSAGE,
@@ -273,13 +273,13 @@ export function createAccountManagement(
           }
 
           const credential =
-            await ctx.context.internalAdapter.findCredentialAccount(
-              ctx.context.session.user.id,
-            );
+            await ctx.context.internalAdapter.findCredentialAccount(user.id);
+          const passwordHash = credential?.password;
           if (
-            !credential?.password ||
+            !credential ||
+            !passwordHash ||
             !(await ctx.context.password.verify({
-              hash: credential.password,
+              hash: passwordHash,
               password: ctx.body.currentPassword,
             }))
           ) {
@@ -287,13 +287,21 @@ export function createAccountManagement(
           }
 
           try {
-            await deleteUser({
+            await closeConfirmedAccount({
               currentUserId: profile.id,
-              targetUserId: profile.id,
+              proof: {
+                authUserId: user.id,
+                sessionId: session.id,
+                credentialId: credential.id,
+                passwordHash,
+              },
             });
           } catch (error) {
             if (error instanceof Error) {
-              if (error.message === USER_ACCOUNT_CHANGED_MESSAGE) {
+              if (
+                error.message === USER_ACCOUNT_CHANGED_MESSAGE ||
+                error.message === PASSWORD_SESSION_CHANGED_MESSAGE
+              ) {
                 throw new APIError("CONFLICT", { message: error.message });
               }
               if (error.message === OWNER_DELETION_MESSAGE) {

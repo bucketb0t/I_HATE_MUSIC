@@ -11,6 +11,7 @@
     "lint": "eslint .",
     "type-check": "tsc --noEmit",
     "database:setup": "tsx backend/database/scripts/run-database-setup.ts",
+    "database:migrate:auth": "tsx backend/database/scripts/auth/run-better-auth-migrations/run-better-auth-migrations.ts",
     "test": "npm run test:unit && npm run test:database && npm run test:e2e",
     "test:unit": "tsx tests/unit/test-unit.ts",
     "test:database": "tsx backend/database/scripts/test-database.ts",

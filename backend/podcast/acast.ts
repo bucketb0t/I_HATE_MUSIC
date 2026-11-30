@@ -1,62 +1,20 @@
 import { XMLParser } from "fast-xml-parser";
 
-type OptionalArray<T> = T | T[] | undefined;
+type RssNode = Record<string, unknown>;
+
+const DEFAULT_FEED_TIMEOUT_MS = 5_000;
 
 export interface AcastPodcastConfiguration {
   feedUrl: string;
   episodesUrl: string;
   fallbackTitle: string;
-  revalidateSeconds: number;
-}
-
-export interface PodcastFetchOptions extends RequestInit {
-  next?: { revalidate: number };
+  requestTimeoutMs?: number;
 }
 
 export type PodcastFeedFetcher = (
   url: string,
-  options: PodcastFetchOptions,
+  options: RequestInit,
 ) => Promise<Pick<Response, "ok" | "text">>;
-
-/* RSS channel fields required by the podcast page. */
-interface AcastRssChannel {
-  title?: string;
-  link?: OptionalArray<string>;
-  description?: string;
-  copyright?: string;
-  language?: string;
-  image?: {
-    url?: string;
-    title?: string;
-    link?: string;
-  };
-  item?: OptionalArray<AcastRssEpisode>;
-  "itunes:author"?: string;
-  "itunes:keywords"?: string;
-  "itunes:subtitle"?: string;
-  "itunes:summary"?: string;
-}
-
-interface AcastRssEpisode {
-  title?: string;
-  link?: string;
-  description?: string;
-  pubDate?: string;
-  enclosure?: {
-    "@_url"?: string;
-    "@_type"?: string;
-    "@_length"?: string;
-  };
-  "itunes:duration"?: string;
-  "itunes:episode"?: number | string;
-  "itunes:summary"?: string;
-}
-
-interface AcastRssFeed {
-  rss?: {
-    channel?: AcastRssChannel;
-  };
-}
 
 export interface PodcastEpisode {
   id: string;
@@ -87,31 +45,60 @@ export interface PodcastShow {
 const defaultPodcastFeedFetcher: PodcastFeedFetcher = (url, options) =>
   fetch(url, options);
 
+async function readFeedXml(
+  configuration: AcastPodcastConfiguration,
+  fetchFeed: PodcastFeedFetcher,
+): Promise<string> {
+  const controller = new AbortController();
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timeoutId = setTimeout(() => {
+      const error = new Error(
+        `The ${configuration.fallbackTitle} Acast feed request timed out.`,
+      );
+      reject(error);
+      controller.abort(error);
+    }, configuration.requestTimeoutMs ?? DEFAULT_FEED_TIMEOUT_MS);
+  });
+
+  try {
+    const xml = fetchFeed(configuration.feedUrl, {
+      cache: "no-store",
+      signal: controller.signal,
+    }).then((response) => {
+      controller.signal.throwIfAborted();
+      if (!response.ok) {
+        throw new Error(
+          `Unable to load the ${configuration.fallbackTitle} Acast feed.`,
+        );
+      }
+      return response.text();
+    });
+
+    /* Bound the caller even when the fetch adapter does not forward cancellation. */
+    return await Promise.race([xml, deadline]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 /** Create a configured Acast RSS loader with an optional fetch adapter. */
 export function createAcastPodcastLoader(
   configuration: AcastPodcastConfiguration,
   fetchFeed: PodcastFeedFetcher = defaultPodcastFeedFetcher,
 ): () => Promise<PodcastShow> {
   return async function getAcastShow(): Promise<PodcastShow> {
-    const response = await fetchFeed(configuration.feedUrl, {
-      next: { revalidate: configuration.revalidateSeconds },
-    });
-
-    if (!response.ok) {
-      throw new Error(
-        `Unable to load the ${configuration.fallbackTitle} Acast feed.`,
-      );
-    }
-
-    const xml = await response.text();
+    const xml = await readFeedXml(configuration, fetchFeed);
 
     const parser = new XMLParser({
       attributeNamePrefix: "@_",
       ignoreAttributes: false,
+      parseTagValue: false,
       textNodeName: "#text",
     });
-    const feed = parser.parse(xml) as AcastRssFeed;
-    const channel = feed.rss?.channel;
+    const feed = readRssNode(parser.parse(xml));
+    const rss = readRssNode(feed?.rss);
+    const channel = readRssNode(rss?.channel);
 
     if (!channel) {
       throw new Error(
@@ -119,19 +106,25 @@ export function createAcastPodcastLoader(
       );
     }
 
-    const episodes = asArray(channel.item).map(mapEpisode);
+    const items = Array.isArray(channel.item) ? channel.item : [channel.item];
+    const episodes = items
+      .map(readRssNode)
+      .filter((item) => item !== undefined)
+      .map(mapEpisode);
 
     return {
-      title: channel.title ?? configuration.fallbackTitle,
-      subtitle: channel["itunes:subtitle"] ?? "",
+      title: readRssText(channel.title) || configuration.fallbackTitle,
+      subtitle: readRssText(channel["itunes:subtitle"]) ?? "",
       summary: cleanAcastText(
-        channel["itunes:summary"] ?? channel.description ?? "",
+        readRssText(channel["itunes:summary"]) ??
+          readRssText(channel.description) ??
+          "",
       ),
-      author: channel["itunes:author"] ?? "",
-      copyright: channel.copyright ?? "",
-      language: channel.language ?? "",
-      keywords: splitKeywords(channel["itunes:keywords"]),
-      imageUrl: cleanTextOrNull(channel.image?.url),
+      author: readRssText(channel["itunes:author"]) ?? "",
+      copyright: readRssText(channel.copyright) ?? "",
+      language: readRssText(channel.language) ?? "",
+      keywords: splitKeywords(readRssText(channel["itunes:keywords"])),
+      imageUrl: cleanTextOrNull(readRssNode(channel.image)?.url),
       acastEpisodesUrl: configuration.episodesUrl,
       feedUrl: configuration.feedUrl,
       episodes,
@@ -139,38 +132,40 @@ export function createAcastPodcastLoader(
   };
 }
 
-function mapEpisode(
-  episode: AcastRssEpisode,
-  fallbackEpisodeIndex: number,
-): PodcastEpisode {
-  /* Normalize RSS text and supply fallback episode IDs and titles. */
-  const title = cleanAcastText(
-    episode.title ?? `Episode ${fallbackEpisodeIndex + 1}`,
-  );
-  const episodeNumber =
-    episode["itunes:episode"] === undefined
-      ? null
-      : String(episode["itunes:episode"]);
+function mapEpisode(episode: RssNode, index: number): PodcastEpisode {
+  const title = cleanTextOrNull(episode.title) ?? `Episode ${index + 1}`;
+  const episodeUrl = cleanTextOrNull(episode.link);
+  const enclosure = readRssNode(episode.enclosure);
 
   return {
-    id: episode.link ?? `${title}-${fallbackEpisodeIndex}`,
+    id: episodeUrl ?? `${title}-${index}`,
     title,
-    episodeNumber,
-    publishedAt: episode.pubDate ?? "",
-    duration: episode["itunes:duration"] ?? null,
+    episodeNumber: readRssText(episode["itunes:episode"]) || null,
+    publishedAt: readRssText(episode.pubDate) ?? "",
+    duration: readRssText(episode["itunes:duration"]) || null,
     description: cleanAcastText(
-      episode["itunes:summary"] ?? episode.description ?? "",
+      readRssText(episode["itunes:summary"]) ??
+        readRssText(episode.description) ??
+        "",
     ),
-    episodeUrl: cleanTextOrNull(episode.link),
-    audioUrl: cleanTextOrNull(episode.enclosure?.["@_url"]),
-    audioMimeType: cleanTextOrNull(episode.enclosure?.["@_type"]),
+    episodeUrl,
+    audioUrl: cleanTextOrNull(enclosure?.["@_url"]),
+    audioMimeType: cleanTextOrNull(enclosure?.["@_type"]),
   };
 }
 
-/** Normalize single and repeated RSS items to arrays. */
-function asArray<T>(maybeArrayValue: OptionalArray<T>): T[] {
-  if (maybeArrayValue === undefined) return [];
-  return Array.isArray(maybeArrayValue) ? maybeArrayValue : [maybeArrayValue];
+function readRssNode(value: unknown): RssNode | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as RssNode;
+  }
+  return undefined;
+}
+
+/** XML text can be stored under #text when its element has attributes. */
+function readRssText(value: unknown): string | undefined {
+  const text =
+    typeof value === "string" ? value : readRssNode(value)?.["#text"];
+  return typeof text === "string" ? text : undefined;
 }
 
 function splitKeywords(rawKeywords: string | undefined): string[] {
@@ -182,8 +177,8 @@ function splitKeywords(rawKeywords: string | undefined): string[] {
 }
 
 /** Use null for missing optional RSS text. */
-function cleanTextOrNull(rawText: string | undefined): string | null {
-  const cleanedValue = cleanAcastText(rawText ?? "");
+function cleanTextOrNull(value: unknown): string | null {
+  const cleanedValue = cleanAcastText(readRssText(value) ?? "");
   return cleanedValue.length > 0 ? cleanedValue : null;
 }
 
@@ -208,7 +203,8 @@ function decodeHtmlEntities(rawTextWithEntities: string): string {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
-    .replace(/&#(\d+);/g, (_, codePoint: string) =>
-      String.fromCodePoint(Number(codePoint)),
-    );
+    .replace(/&#(\d+);/g, (entity, decimal: string) => {
+      const codePoint = Number(decimal);
+      return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : entity;
+    });
 }

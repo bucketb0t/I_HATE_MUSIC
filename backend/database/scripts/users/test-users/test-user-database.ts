@@ -4,9 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { createAdministrationManagement } from "../../../../authentication/administration-management";
 import type { UserDatabaseTestContext } from "./test-user-context";
-import { assert } from "./test-user-helpers";
 import { testUserChangeConcurrency } from "./test-user-concurrency";
 import {
   testAccountDeletion,
@@ -17,6 +15,7 @@ import {
 } from "./test-user-lifecycle";
 import { testOwnerSetup } from "./test-owner-setup";
 import { testAccountManagement } from "./test-account-management";
+import { testUserAdministration } from "./test-user-administration";
 import { testUserReads } from "./test-user-reads";
 import { testRolesAndOwnershipTransfer } from "./test-user-roles";
 import {
@@ -82,20 +81,8 @@ export async function runUserDatabaseTests(): Promise<void> {
       testRunId: randomUUID().slice(0, 8),
     };
 
-    const owner = await testOwnerSetup(context);
-    const adminStatusInput = createAdministrationManagement({
-      userReader,
-      userWriter,
-    }).endpoints.updateAdministrativeUserStatus.options.body;
-    assert(
-      adminStatusInput.parse({
-        targetUserId: ` ${owner.id} `,
-        status: "disabled",
-      }).targetUserId === owner.id &&
-        !adminStatusInput.safeParse({ targetUserId: "   ", status: "disabled" })
-          .success,
-      "admin status requests should validate and compare a normalized user ID",
-    );
+    const { owner, password: ownerPassword } = await testOwnerSetup(context);
+    await testUserAdministration(context, owner, ownerPassword);
     await testAccountManagement(context, owner);
     await testFailedSignupRecovery(context);
     await testCommittedSignupRecovery(context);

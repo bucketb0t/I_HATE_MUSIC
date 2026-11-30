@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Client, Transaction } from "@libsql/client";
-import type { AuthUserLifecycle } from "@/backend/authentication/auth-user-lifecycle";
+import type {
+  AuthUserLifecycle,
+  VerifiedPasswordSession,
+} from "@/backend/authentication/auth-user-lifecycle";
 import {
   requireActiveUser,
   requireCanManageUser,
@@ -27,6 +30,8 @@ export const OWNER_DELETION_MESSAGE =
   "Transfer ownership before deleting the owner account.";
 export const OWNER_LOGIN_REQUIRED_MESSAGE =
   "The new owner must have a linked password login.";
+export const PASSWORD_SESSION_CHANGED_MESSAGE =
+  "Your session or password changed. Sign in again and retry.";
 export const USERNAME_TAKEN_MESSAGE = "Username is already registered.";
 
 const matchingRevision = `EXISTS (
@@ -48,6 +53,11 @@ export interface DeleteUserInput {
   targetUserId: string;
 }
 
+export interface CloseConfirmedAccountInput {
+  currentUserId: string;
+  proof: VerifiedPasswordSession;
+}
+
 export interface ReactivateUserInput {
   currentUserId: string;
   targetUserId: string;
@@ -56,6 +66,10 @@ export interface ReactivateUserInput {
 export interface TransferOwnershipInput {
   currentOwnerId: string;
   targetUserId: string;
+}
+
+export interface TransferConfirmedOwnershipInput extends TransferOwnershipInput {
+  proof: VerifiedPasswordSession;
 }
 
 export interface CreateNormalUserAfterSignupInput {
@@ -89,8 +103,12 @@ export interface UserWriter {
   updateUsername(input: UpdateUsernameInput): Promise<StoredUser>;
   disableUser(input: DisableUserInput): Promise<StoredUser>;
   deleteUser(input: DeleteUserInput): Promise<StoredUser>;
+  closeConfirmedAccount(input: CloseConfirmedAccountInput): Promise<StoredUser>;
   reactivateUser(input: ReactivateUserInput): Promise<StoredUser>;
   transferOwnership(input: TransferOwnershipInput): Promise<StoredUser>;
+  transferConfirmedOwnership(
+    input: TransferConfirmedOwnershipInput,
+  ): Promise<StoredUser>;
   setUserRole(input: SetUserRoleInput): Promise<StoredUser>;
 }
 
@@ -151,8 +169,25 @@ export function createUserWriter(
     getCurrentTime = Date.now,
   } = dependencies;
   const { getUserByAuthProviderId, getUserById, getOwner } = userReader;
-  const { deleteAuthUser, hasPasswordLogin, revokeSessions } =
-    authUserLifecycle;
+  const {
+    deleteAuthUser,
+    hasPasswordLogin,
+    isCurrentPasswordSession,
+    revokeSessions,
+  } = authUserLifecycle;
+
+  async function requireCurrentPasswordSession(
+    transaction: Transaction,
+    user: StoredUser,
+    proof: VerifiedPasswordSession,
+  ): Promise<void> {
+    if (
+      user.auth_provider_user_id !== proof.authUserId ||
+      !(await isCurrentPasswordSession(transaction, proof))
+    ) {
+      throw new Error(PASSWORD_SESSION_CHANGED_MESSAGE);
+    }
+  }
 
   async function withWriteTransaction<Result>(
     action: (transaction: Transaction) => Promise<Result>,
@@ -478,7 +513,10 @@ export function createUserWriter(
    * Soft-delete and remove auth access. Release the email, reserve the username,
    * and prevent normal reactivation.
    */
-  async function deleteUser(input: DeleteUserInput): Promise<StoredUser> {
+  async function writeUserDeletion(
+    input: DeleteUserInput,
+    proof: VerifiedPasswordSession | null,
+  ): Promise<StoredUser> {
     const currentUser = requireActiveUser(
       requireStoredUser(
         await getUserById(input.currentUserId),
@@ -506,6 +544,10 @@ export function createUserWriter(
 
     return withWriteTransaction(async (transaction) => {
       await requireUnchangedUser(transaction, currentUser);
+      if (proof !== null) {
+        await requireCurrentPasswordSession(transaction, currentUser, proof);
+      }
+
       const result = await transaction.execute({
         sql: `
           UPDATE users
@@ -537,6 +579,21 @@ export function createUserWriter(
     });
   }
 
+  /** Delete from a trusted internal caller. Self-service closure needs password proof. */
+  function deleteUser(input: DeleteUserInput): Promise<StoredUser> {
+    return writeUserDeletion(input, null);
+  }
+
+  function closeConfirmedAccount({
+    currentUserId,
+    proof,
+  }: CloseConfirmedAccountInput): Promise<StoredUser> {
+    return writeUserDeletion(
+      { currentUserId, targetUserId: currentUserId },
+      proof,
+    );
+  }
+
   /** Reactivate disabled accounts only; deleted identities have released their auth links. */
   async function reactivateUser(
     input: ReactivateUserInput,
@@ -562,8 +619,9 @@ export function createUserWriter(
   }
 
   /** Transfer ownership atomically: demote the current owner to admin and promote the active target. */
-  async function transferOwnership(
+  async function writeOwnershipTransfer(
     input: TransferOwnershipInput,
+    proof: VerifiedPasswordSession | null,
   ): Promise<StoredUser> {
     const currentOwner = requireActiveUser(
       requireStoredUser(
@@ -630,8 +688,25 @@ export function createUserWriter(
         throw new Error(OWNER_LOGIN_REQUIRED_MESSAGE);
       }
 
+      if (proof !== null) {
+        await requireCurrentPasswordSession(transaction, currentOwner, proof);
+      }
+
       return newOwner;
     });
+  }
+
+  /** Transfer ownership from a trusted internal caller. Browser requests need proof. */
+  function transferOwnership(
+    input: TransferOwnershipInput,
+  ): Promise<StoredUser> {
+    return writeOwnershipTransfer(input, null);
+  }
+
+  function transferConfirmedOwnership(
+    input: TransferConfirmedOwnershipInput,
+  ): Promise<StoredUser> {
+    return writeOwnershipTransfer(input, input.proof);
   }
 
   /** Owner-only role changes for active non-owner accounts; ownership uses transferOwnership. */
@@ -691,8 +766,10 @@ export function createUserWriter(
     updateUsername,
     disableUser,
     deleteUser,
+    closeConfirmedAccount,
     reactivateUser,
     transferOwnership,
+    transferConfirmedOwnership,
     setUserRole,
   });
 }

@@ -1,5 +1,4 @@
 import { headers } from "next/headers";
-import { auth } from "@/backend/authentication/auth";
 import AccountAuthPanel from "@/front-end/features/account-auth/AccountAuthPanel";
 
 export const metadata = {
@@ -7,8 +6,10 @@ export const metadata = {
 };
 
 export default async function AccountPage() {
+  const requestHeaders = await headers();
+  const { auth } = await import("@/backend/authentication/auth");
   const initialSession = await auth.api.getSession({
-    headers: await headers(),
+    headers: requestHeaders,
   });
 
   return <AccountAuthPanel initialSession={initialSession} />;

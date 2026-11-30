@@ -4,29 +4,33 @@ const MEDIA_HAVE_METADATA = 1;
 export async function playAudioFromTimestamp(
   audioElement: HTMLAudioElement,
   seconds: number,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return;
+
   if (audioElement.readyState < MEDIA_HAVE_METADATA) {
-    await waitForAudioMetadata(audioElement);
+    await waitForAudioMetadata(audioElement, signal);
   }
+
+  if (signal?.aborted) return;
 
   seekAudioToTimestamp(audioElement, seconds);
   await audioElement.play();
 }
 
-function waitForAudioMetadata(audioElement: HTMLAudioElement): Promise<void> {
-  /* Wait for metadata before seeking. */
-  if (audioElement.readyState >= MEDIA_HAVE_METADATA) {
-    return Promise.resolve();
-  }
-
+function waitForAudioMetadata(
+  audioElement: HTMLAudioElement,
+  signal?: AbortSignal,
+): Promise<void> {
   return new Promise((resolve, reject) => {
     /* Bound metadata waiting so handoff cannot hang. */
-    const timeoutId = window.setTimeout(resolveMetadataWait, 2000);
+    const timeoutId = setTimeout(resolveMetadataWait, 2000);
 
     function cleanup(): void {
-      window.clearTimeout(timeoutId);
+      clearTimeout(timeoutId);
       audioElement.removeEventListener("loadedmetadata", resolveMetadataWait);
       audioElement.removeEventListener("error", rejectMetadataWait);
+      signal?.removeEventListener("abort", resolveMetadataWait);
     }
 
     function resolveMetadataWait(): void {
@@ -41,6 +45,7 @@ function waitForAudioMetadata(audioElement: HTMLAudioElement): Promise<void> {
 
     audioElement.addEventListener("loadedmetadata", resolveMetadataWait);
     audioElement.addEventListener("error", rejectMetadataWait);
+    signal?.addEventListener("abort", resolveMetadataWait, { once: true });
     audioElement.load();
   });
 }

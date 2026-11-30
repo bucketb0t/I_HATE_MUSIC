@@ -120,7 +120,7 @@ function EpisodeCard({ episode, featured = false }: EpisodeCardProps) {
         </div>
       </div>
 
-      <h2>{episode.title}</h2>
+      <h2 id={featured ? "latest-title" : undefined}>{episode.title}</h2>
       <p>{episode.description}</p>
 
       <EpisodeMediaTabs
